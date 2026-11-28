@@ -165,6 +165,9 @@ and a `CRASH` line on fatal failures. Logs also persist in Files › On My iPhon
 (up to about 2 MB, kept after the app is terminated), so after a restart you can open
 Settings › Diagnostics & Experiments › Logs › "Load saved logs" to review the previous run; the app also
 records the previous run's last line at launch. This helps tell an iOS policy stop from memory reclaim or a crash.
+Since v7 the app also logs `停止 CarPlay（来源：…）` and `CarPlay 会话结束：…` (the origin of any session end),
+launch-stage lines, and, on a crash, every call-stack frame plus the last 16 KB of logs; if the session ends in
+the background, CarPlay is restarted automatically when the app comes back to the foreground.
 The default build does not embed
 an MFi identity; after installation you still import `certificate.p7b`, `leaf.cer`, and
 `private.x963` in the app. The CarPlay accessory authentication itself cannot be removed.

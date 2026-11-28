@@ -183,3 +183,12 @@ EYLink 等待网络：未能完成操作。（Network.NWError错误50 - Network 
 诊断日志持久化在 App 的 `Documents/Diagnostics/`（`current.log` + 轮转 `previous.log`，合计约 2 MB，
 文件 App › 我的 iPhone › CarWithin › Diagnostics 可直接查看），**App 被系统终止后仍保留**；
 启动时先写 `App 启动：…` 和 `上次运行最后一行：…`，App 内「日志 → 载入已保存日志」可查看上次运行记录。
+
+### 附：v7 会话/启动诊断（2026-11-28）
+
+v7 在 v5/v6 诊断之上补充：
+
+- 停止 CarPlay（来源：…）：stop() 开头记录 4 帧调用栈（symbol），用于区分用户点停止、锁屏后会话被系统结束、链路失败等路径；
+- CarPlay 会话结束：<message>：sameDevice.onFinished 记录系统/接收端给出的结束原因；若结束时 App 在后台且「锁屏与后台继续运行」开启，回到前台会自动重启 CarPlay；
+- 启动阶段：iewDidLoad 完成、iewDidAppear 开始/完成、自动检查更新开始/结束，用于定位启动崩溃发生在哪个阶段（v6 在 iOS 27.0.1 上有两次启动崩溃：NSInvalidArgumentException -[__NSArrayM insertObject:atIndex:]: object cannot be nil，全 UIKit 帧）；
+- 崩溃记录：未捕获异常记录**全部**调用栈帧 + 崩溃前 16 KB 日志（CRASH 最近日志），信号崩溃仍走 async-signal-safe 的 open/write/close。

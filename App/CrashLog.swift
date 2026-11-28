@@ -23,9 +23,14 @@ enum CrashLog {
         }
         pathCString = strdup(LocalDiagnosticLog.filePath)
         NSSetUncaughtExceptionHandler { exception in
-            let symbols = exception.callStackSymbols.prefix(25).joined(separator: " | ")
+            // 先取崩溃前的日志尾部，再写入崩溃内容，避免把崩溃行自己混进去两次。
+            let recent = LocalDiagnosticLog.savedLogText(maxBytes: 16 * 1024)
             LocalDiagnosticLog.appendSync("CRASH 未捕获异常：\(exception.name.rawValue)：\(exception.reason ?? "无描述")")
-            LocalDiagnosticLog.appendSync("CRASH 调用栈：\(symbols)")
+            LocalDiagnosticLog.appendSync("CRASH 调用栈帧数：\(exception.callStackSymbols.count)")
+            LocalDiagnosticLog.appendSync("CRASH 调用栈（全部）：\n" + exception.callStackSymbols.joined(separator: "\n"))
+            if !recent.isEmpty {
+                LocalDiagnosticLog.appendSync("CRASH 最近日志：\n" + recent)
+            }
         }
         let signals: [(Int32, String)] = [
             (SIGABRT, "CRASH 信号 SIGABRT(6)：程序主动中止，通常是未捕获的 Swift/ObjC 错误"),

@@ -435,8 +435,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        log(CWL("启动阶段：viewDidAppear 开始"))
         if !running { modeChanged() }
+        log(CWL("启动阶段：viewDidAppear 完成"))
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            self?.log(CWL("启动阶段：延迟 3 秒检查更新"))
             self?.checkForUpdates(manual: false)
         }
         #if DEBUG
@@ -866,8 +869,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         pictureInPicture.onRestore = { [weak self] in
             self?.hideFullscreen()
         }
-        receiver.onFailure = { [weak self] in self?.stop() }
+        receiver.onFailure = { [weak self] in
+            self?.log(CWL("CarPlay 接收失败，停止本次会话"))
+            self?.stop()
+        }
         bluetooth.onFailure = { [weak self] message in
+            self?.log(CWL("蓝牙/CarPlay 链路失败：{1}", [message]))
             self?.stop()
             self?.statusLabel.text = message
         }
@@ -901,8 +908,18 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         sameDevice.onLog = { [weak self] in self?.log($0) }
         sameDevice.onFinished = { [weak self] message in
-            self?.stop()
-            self?.statusLabel.text = message
+            guard let self else { return }
+            self.log(CWL("CarPlay 会话结束：{1}", [message]))
+            // 锁屏/进后台时会话被系统结束：先正常停止，回到 App 后自动重启投屏。
+            let backgrounded = UIApplication.shared.applicationState != .active
+            self.stop()
+            self.statusLabel.text = message
+            if backgrounded, self.keepAliveSwitch.isOn {
+                self.pendingRestartReason = message
+                // 重新开启静音保活，避免会话结束后 App 在后台被系统回收；回到前台会自动重启 CarPlay。
+                self.keepAlive.start()
+                self.log(CWL("会话在后台结束，保持后台运行，回到 App 后自动重启 CarPlay"))
+            }
         }
         #if DEBUG
         // Clears screens recorded by automated tests with a simulated browser.
@@ -934,6 +951,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         updateTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             self?.checkForUpdates(manual: false)
         }
+        log(CWL("启动阶段：viewDidLoad 完成"))
     }
     deinit {
         instrumentAutoStartTimer?.invalidate()
@@ -1896,6 +1914,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
 
     private func stop(keepVehicleNavigation: Bool = false) {
+        let origin = Thread.callStackSymbols.dropFirst().prefix(4).joined(separator: " | ")
+        log(CWL("停止 CarPlay（来源：{1}）", [origin]))
         instrumentAutoStartGeneration = UUID()
         instrumentAutoStartSuppressed = instrumentAutoStartEndpoint()?.key
         if !keepVehicleNavigation {
@@ -2110,7 +2130,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if running, keepAliveSwitch.isOn { keepAlive.start() }
         if let reason = pendingRestartReason {
             pendingRestartReason = nil
-            restartCarPlay(reason: reason, forPerformance: true)
+            if running {
+                restartCarPlay(reason: reason, forPerformance: true)
+            } else if modeControl.selectedSegmentIndex == 1, identity != nil {
+                // 会话在后台被系统结束（锁屏等）：回到 App 后自动重新启动 CarPlay。
+                log(CWL("自动恢复投屏：{1}", [String(describing: reason)]))
+                restartingAutomatically = true
+                toggleReceiver()
+                restartingAutomatically = false
+            }
         } else {
             scheduleScreenAdaptation()
         }
@@ -2690,6 +2718,7 @@ extension ReceiverViewController {
             guard canAutomaticallyCheckUpdates, AppUpdatePolicy().shouldCheck() else { return }
         }
         checkingForUpdates = true
+        if !manual { log(CWL("启动阶段：自动检查更新开始")) }
         reloadVisibleSettings()
         updateCheckTask = Task { [weak self] in
             guard let self else { return }
@@ -2697,6 +2726,7 @@ extension ReceiverViewController {
                 self.checkingForUpdates = false
                 self.updateCheckTask = nil
                 self.reloadVisibleSettings()
+                if !manual { self.log(CWL("启动阶段：自动检查更新结束")) }
             }
             do {
                 let release = try await AppReleaseService().latest()
@@ -2750,7 +2780,7 @@ extension ReceiverViewController {
 
     private func presentReleaseController(_ controller: UIViewController, automatic: Bool) {
         let presenter = settingsNavigation ?? self
-        guard presenter.presentedViewController == nil else { return }
+        guard presenter.presentedViewController == nil, presenter.viewIfLoaded?.window != nil else { return }
         controller.modalPresentationStyle = .pageSheet
         controller.sheetPresentationController?.detents = [.large()]
         updateSheet = controller
