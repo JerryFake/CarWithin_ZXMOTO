@@ -8,30 +8,41 @@ enum LocalDiagnosticLog {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Diagnostics", isDirectory: true)
     }
     static func append(_ line: String) {
-        queue.async {
-            do {
-                var folder = directory
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                var values = URLResourceValues(); values.isExcludedFromBackup = true
-                try folder.setResourceValues(values)
-                let file = folder.appendingPathComponent("current.log")
-                if let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size >= maximumBytes {
-                    let previous = folder.appendingPathComponent("previous.log")
-                    try? FileManager.default.removeItem(at: previous)
-                    try FileManager.default.moveItem(at: file, to: previous)
-                }
-                // Defensive redaction for accidentally interpolated credentials in future logs.
-                let clean = line.replacingOccurrences(of: #"(?i)(password|pwd|privateKey|pairingKey)\s*[=:]\s*[^\s,}]+"#, with: "$1=<redacted>", options: .regularExpression)
-                let bytes = Data((clean.prefix(8192) + "\n").utf8)
-                if !FileManager.default.fileExists(atPath: file.path) {
-                    try bytes.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-                } else {
-                    let handle = try FileHandle(forWritingTo: file); defer { try? handle.close() }
-                    try handle.seekToEnd(); try handle.write(contentsOf: bytes)
-                }
-            } catch { /* Diagnostics must not stop a projection session. */ }
-        }
+        queue.async { write(line) }
     }
+
+    /// 同步写一行，供崩溃处理器等不能排队的场景使用。
+    static func appendSync(_ line: String) {
+        write(line)
+    }
+
+    /// `current.log` 的绝对路径（崩溃信号处理器用 C 字符串预先打开它）。
+    static var filePath: String { directory.appendingPathComponent("current.log").path }
+
+    private static func write(_ line: String) {
+        do {
+            var folder = directory
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            var values = URLResourceValues(); values.isExcludedFromBackup = true
+            try folder.setResourceValues(values)
+            let file = folder.appendingPathComponent("current.log")
+            if let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size >= maximumBytes {
+                let previous = folder.appendingPathComponent("previous.log")
+                try? FileManager.default.removeItem(at: previous)
+                try? FileManager.default.moveItem(at: file, to: previous)
+            }
+            // Defensive redaction for accidentally interpolated credentials in future logs.
+            let clean = line.replacingOccurrences(of: #"(?i)(password|pwd|privateKey|pairingKey)\s*[=:]\s*[^\s,}]+"#, with: "$1=<redacted>", options: .regularExpression)
+            let bytes = Data((clean.prefix(8192) + "\n").utf8)
+            if !FileManager.default.fileExists(atPath: file.path) {
+                try bytes.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            } else {
+                let handle = try FileHandle(forWritingTo: file); defer { try? handle.close() }
+                try handle.seekToEnd(); try handle.write(contentsOf: bytes)
+            }
+        } catch { /* Diagnostics must not stop a projection session. */ }
+    }
+
     static func export(_ completion: @escaping (URL?) -> Void) {
         queue.async {
             let content = ["previous.log", "current.log"].compactMap { try? Data(contentsOf: directory.appendingPathComponent($0)) }.reduce(Data(), +)

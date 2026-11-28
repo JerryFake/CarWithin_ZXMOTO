@@ -5,6 +5,7 @@ import AVKit
 import Network
 import NetworkExtension
 import CoreLocation
+import Darwin
 import PhotosUI
 import ImageIO
 import UniformTypeIdentifiers
@@ -229,7 +230,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let eylinkCardStatus = UILabel()
     private let eylinkStatus = StatusLabel()
     private let eylinkAddressField = UITextField()
-    /// 张雪 500RR / 820R 都走 EYLink；800×480 只是初始请求值，实际画面尺寸由仪表 OK 包协商。
+    /// 张雪 500RR / 820R 都走 EYLink。仪表 OK 实测镜像窗口 800×368；CarPlay 画布按同比例
+    /// 2 倍声明 1600×736，再由 EYLink 输出精确缩小 0.5。
     private var eylinkProfile: EylinkProfile? {
         switch outputMode {
         case .zxmoto500rr: return .zxmoto500rr
@@ -290,6 +292,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private lazy var pictureInPicture = CarPlayPictureInPicture(surface: videoSurface)
     private let keepAlive = BackgroundKeepAlive()
     private let keepAliveSwitch = UISwitch()
+    private var backgroundHeartbeat: Timer?
+    private var backgroundSince: Date?
     private let headUnitOutput = ChoiceMenu(items: HeadUnitOutput.menuOrder.map(\.title))
     private enum HeadUnitOutput: Int {
         // Persisted in headUnitOutputV2. Append new modes after existing values.
@@ -312,7 +316,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             case .zeehoAE2: return CWL("极核 AE2 Pro 5 寸")
             case .cfmoto5: return CWL("春风 5 寸")
             case .cfmoto62: return CWL("春风 6.2 寸")
-            case .zxmoto500rr: return CWL("张雪 500RR 5 寸")
+            case .zxmoto500rr: return CWL("张雪 500RR")
             case .zxmoto820r: return CWL("张雪 820R")
             default: return motorcycleProfile?.menuTitle ?? ""
             }
@@ -2076,6 +2080,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
     @objc private func willResignActive() {
         guard running else { return }
+        log(CWL("App 将进入非活跃状态（锁屏或切换 App）"))
         // Normally already running; retry if foreground activation failed.
         if keepAliveSwitch.isOn { keepAlive.start() }
         if pausesLocalPreviewWhenInactive {
@@ -2089,6 +2094,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         pictureInPicture.awaitAutomaticStart()
     }
     @objc private func becameActive() {
+        if let since = backgroundSince {
+            log(CWL("App 回到前台（后台运行 {1} 秒）", [String(describing: Int(Date().timeIntervalSince(since)))]))
+        }
+        stopBackgroundHeartbeat()
         refreshNetworkAddresses()
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
             self?.checkForUpdates(manual: false)
@@ -2239,11 +2248,57 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if keepAliveSwitch.isOn, !keepAlive.isRunning, keepAlive.start() { log(CWL("后台保持在进入后台时重试成功")) }
         if canRunInBackground {
             log(keepAlive.isRunning ? CWL("App 已进入后台，CarPlay 继续运行") : CWL("App 已进入后台，由画中画保持运行"))
+            startBackgroundHeartbeat()
         } else {
             log(CWL("App 已进入后台且没有画中画或后台保持，iOS 会挂起 App，已停止 CarPlay"))
             stop()
         }
     }
+    /// 每 30 秒记录一次后台心跳，方便用户导出日志后判断是 App 被系统终止还是别的原因。
+    private func startBackgroundHeartbeat() {
+        backgroundSince = Date()
+        backgroundHeartbeat?.invalidate()
+        let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
+            guard let self, let since = self.backgroundSince else { return }
+            let seconds = Int(Date().timeIntervalSince(since))
+            let pictureInPictureState = self.pictureInPicture.isActive
+                ? CWL("活动")
+                : (self.pictureInPicture.canKeepSessionInBackground ? CWL("等待系统") : CWL("未活动"))
+            self.log(CWL("后台心跳：已后台 {1} 秒；后台保持={2}；画中画={3}；CarPlay={4}；内存 {5} MB", [String(describing: seconds),
+                                                                                                  self.keepAlive.isRunning ? CWL("开") : CWL("关"),
+                                                                                                  String(describing: pictureInPictureState),
+                                                                                                  self.running ? CWL("运行") : CWL("停止"),
+                                                                                                  String(describing: self.currentMemoryMB())]))
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        backgroundHeartbeat = timer
+        timer.fire()
+    }
+
+    private func stopBackgroundHeartbeat() {
+        backgroundHeartbeat?.invalidate()
+        backgroundHeartbeat = nil
+        backgroundSince = nil
+    }
+
+    /// 当前进程占用内存（phys_footprint），用于排查后台被系统回收。
+    private func currentMemoryMB() -> Int {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { pointer -> kern_return_t in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), rebound, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return 0 }
+        return Int(info.phys_footprint / 1_048_576)
+    }
+
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        log(CWL("收到内存警告，当前占用 {1} MB", [String(describing: currentMemoryMB())]))
+    }
+
     @objc private func copyLog() { UIPasteboard.general.string = lines.joined(separator: "\n") }
     private func log(_ message: String) {
         let timestamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
@@ -2766,7 +2821,7 @@ extension ReceiverViewController {
         page(CWL("画面")) { [unowned self] in
             if let eylink = eylinkProfile {
                 return [
-                    SettingsSection(eylink.label, [.info(CWL("仪表画面"), "\(eylink.encodeWidth)×\(eylink.encodeHeight) · H.264 · EYLink(TCP 11111) · \(eylink.fps) FPS")]),
+                    SettingsSection(eylink.label, [.info(CWL("CarPlay 画布"), "\(eylink.encodeWidth)×\(eylink.encodeHeight) · H.264 · EYLink(TCP 11111) · \(eylink.fps) FPS"), .info(CWL("编码输出"), CWL("按仪表 OK 包协商（实测 800×368 @ 30 FPS）"))]),
                     SettingsSection(CWL("图标"), [.control(CWL("CarPlay 图标大小"), icon: ("square.grid.2x2.fill", .systemPurple), iconSizeControl)])
                 ]
             }
@@ -3153,7 +3208,7 @@ extension ReceiverViewController {
                 rows.append(.note(zeehoStatus))
                 return [SettingsSection(name, footer: CWL("先在 CarWithin 点“启动本机 CarPlay”。若仪表没出画，保持 CarWithin 运行，再去极核 APP 打开仪表投屏导航。仪表出画后立刻切回或划掉极核 APP。声音由 iPhone 或蓝牙输出。"), rows)]
             case .zxmoto500rr, .zxmoto820r:
-                return [SettingsSection(headUnitOutput.selectedTitle, footer: "iPhone 加入 ZXMOTO 仪表 Wi-Fi（热点名一般是 iteAP 或 ZXMOTO-…），在仪表打开投屏导航后启动 CarPlay。500RR 与 820R 都走同一套 EYLink 协议：镜像走 TCP 11111（BSD socket 直连，失败会打印 errno），控制 TCP 11113；网关默认取手机 IP 网段的 .1（常见 192.168.21.1 或 192.168.43.1），实际画面尺寸由仪表回到的 OK 包协商。BLE 扫码握手暂未实现，若手动连接无画面请提交日志。", [
+                return [SettingsSection(headUnitOutput.selectedTitle, footer: "iPhone 加入 ZXMOTO 仪表 Wi-Fi（热点名一般是 iteAP 或 ZXMOTO-…），在仪表打开投屏导航后启动 CarPlay。500RR 与 820R 都走同一套 EYLink 协议：镜像走 TCP 11111（BSD socket 直连，失败会打印 errno），控制 TCP 11113；网关默认取手机 IP 网段的 .1（常见 192.168.21.1 或 192.168.43.1）。仪表 OK 实测镜像窗口 800×368 @ 30 FPS；CarPlay 画布按 1600×736 声明后精确缩小 0.5，画面铺满无黑边。BLE 扫码握手暂未实现，若手动连接无画面请提交日志。锁屏续投需在 iOS 打开「CarPlay 锁定时允许」和「自动开启画中画」，并保持下方后台开关开启。", [
                     .field(CWL("仪表 IP 地址"), eylinkAddressField, placeholder: "192.168.43.1"),
                     .note(eylinkStatus)
                 ])]

@@ -20,12 +20,16 @@ struct EylinkProfile: Equatable {
     let bitrate: Int
     let label: String
 
-    static let zxmoto500rr = EylinkProfile(width: 800, height: 480, fps: 30, bitrate: 4_000_000,
-                                           label: "张雪 500RR 5 寸")
+    /// 仪表 `OK` 包实测（500RR 与 820R 相同）：镜像窗口 **800×368** @ 30 FPS、3000 kbps。
+    /// 这里声明的是 CarPlay 画布：按镜像窗口等比放大 2 倍为 **1600×736**，手机以超宽布局
+    /// 原生渲染，再精确缩小 0.5 交给仪表；避免把 5:3 的 800×480 画布塞进 2.17:1 的窗口
+    /// 而出现左右黑边。真实编码尺寸始终以仪表 `OK` 包回报值为准。
+    static let zxmoto500rr = EylinkProfile(width: 1600, height: 736, fps: 30, bitrate: 4_000_000,
+                                           label: "张雪 500RR")
 
-    /// 820R 的仪表是 6.2 寸 TFT（部分资料/早期样车按 5 寸处理）；这里仍以
-    /// 仪表 `OK` 包回报的尺寸为准，800×480 只是 MIRROR_START 的初始请求值。
-    static let zxmoto820r = EylinkProfile(width: 800, height: 480, fps: 30, bitrate: 4_000_000,
+    /// 820R 的仪表镜像窗口与 500RR 相同（实测 800×368，早期资料按 5/6.2 寸描述），
+    /// 因此共用同一套 EYLink 参数与 1600×736 的 CarPlay 画布。
+    static let zxmoto820r = EylinkProfile(width: 1600, height: 736, fps: 30, bitrate: 4_000_000,
                                           label: "张雪 820R")
 
     /// MIRROR_START 携带的是手机屏幕像素尺寸（官方 Android 用 WindowUtil 的值，
@@ -481,7 +485,7 @@ final class EylinkOutput {
             encoder = nil
             stopStartTimer()
             report("仪表已就绪 · \(encodeWidth)×\(encodeHeight) · \(encodedFPS) FPS")
-            onLog("EYLink 编码参数：\(encodeWidth)×\(encodeHeight) @ \(encodedFPS) FPS，\(encodedBitrate) bps（profile 请求 \(profile.width)×\(profile.height)）")
+            onLog("EYLink 编码参数：\(encodeWidth)×\(encodeHeight) @ \(encodedFPS) FPS，\(encodedBitrate) bps（CarPlay 画布 \(profile.width)×\(profile.height) → 仪表窗口 \(encodeWidth)×\(encodeHeight)，缩放 \(String(format: "%.3f", Double(encodeWidth) / Double(max(1, profile.width))))×）")
             requestKeyframe()
         }
 
