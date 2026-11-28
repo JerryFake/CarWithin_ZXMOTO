@@ -1,4 +1,5 @@
 import CoreImage
+import Darwin
 import Foundation
 import Network
 import UIKit
@@ -6,10 +7,9 @@ import VideoToolbox
 
 /// ZXMOTO 仪表（EYLink / EryaNet）的输出规格。
 ///
-/// 500RR 与 820R 的“投屏导航”都走 EYLink：手机加入仪表热点（`iteAP` 或 `ZXMOTO-…`）后直连 `192.168.43.1`：
+/// 500RR 与 820R 的“投屏导航”都走 EYLink：手机加入仪表热点（`iteAP` 或 `ZXMOTO-…`）后直连仪表网关 `.1`：
 /// - TCP 11111：镜像通道（官方 Android App 在无蓝牙/手动连热点时走 TCP），
 ///   收 `OK` 画面参数、发 `MIRROR_START` 与 H.264 帧；
-/// - UDP 11111：旧固件的镜像通道（本实现作为回退）；
 /// - TCP 11113：控制通道，收发 `EY` JSON 帧（可选，本实现只用来读日志）。
 ///
 /// 仪表尺寸由 `OK` 包协商，默认值只用于 MIRROR_START 的初始请求。
@@ -106,6 +106,10 @@ private enum EylinkPacket {
 
 /// ZXMOTO 投屏输出：把 CarPlay 的 H.264 解回像素，缩放成仪表协商尺寸重新编码，
 /// 再按 EYLink 的镜像协议逐帧发送。
+///
+/// 网络层使用 BSD socket（`TailingSocket`）而不是 `NWConnection`：iOS 18/26 上
+/// `NWConnection` 在本地网络场景可能长时间停在 `.preparing/.waiting` 且不报错，
+/// 连 SYN 都不发；BSD `connect()` 会直接返回 errno（拒绝/超时/不可达），便于现场排错。
 final class EylinkOutput {
     private let queue: DispatchQueue
     private var session: Session?
@@ -148,7 +152,12 @@ final class EylinkOutput {
         let onLog: (String) -> Void
         let requestKeyframe: () -> Void
 
+        /// 镜像通道的收发线程（BSD socket 阻塞读）。
         private let networkQueue = DispatchQueue(label: "CarWithin.eylink.network", qos: .userInitiated)
+        /// 控制通道独立线程，避免被镜像读循环阻塞。
+        private let controlQueue = DispatchQueue(label: "CarWithin.eylink.control", qos: .utility)
+        /// 所有 socket 写操作串行化（视频帧 / MIRROR_START / WIDTH_HEIGHT）。
+        private let writeQueue = DispatchQueue(label: "CarWithin.eylink.write", qos: .userInitiated)
         private let lock = NSLock()
         private var cancelled = false
         private var acceptingFrames = true
@@ -160,13 +169,11 @@ final class EylinkOutput {
         private var inFlight = 0
         private var status = ""
 
-        private var mirror: NWConnection?
-        private var control: NWConnection?
-        private var mirrorBuffer: [UInt8] = []
-        private var controlBuffer: [UInt8] = []
+        private var mirrorSocket: TailingSocket?
+        private var controlSocket: TailingSocket?
+        private var mirrorPending: [UInt8] = []
         private var mirrorReady = false
-        private var mirrorIsUDP = false
-        private var triedUDPFallback = false
+        private var mirrorAttempts = 0
         private var requestWidth: Int
         private var requestHeight: Int
         private var startTimer: DispatchSourceTimer?
@@ -223,20 +230,19 @@ final class EylinkOutput {
 
         func start() {
             report("正在连接\(profile.label)仪表…")
-            onLog("EYLink 目标 \(targetAddress)：镜像 TCP 11111、控制 TCP 11113；本机 Wi-Fi 地址 \(localAddress ?? "未检测到")")
+            let localText = localAddress ?? "未检测到"
+            onLog("EYLink 目标 \(targetAddress)：镜像 TCP 11111、控制 TCP 11113；本机 Wi-Fi 地址 \(localText)")
             if localAddress?.isEmpty != false {
                 onLog("未检测到本机 Wi-Fi 地址：请先在 设置 → Wi-Fi 加入仪表热点（iteAP 或 ZXMOTO-…）再启动")
             }
-            queue.async { [self] in
-                openMirror(udp: false)
-                openControl()
-            }
+            networkQueue.async { [self] in runMirror() }
+            controlQueue.async { [self] in runControl() }
             DispatchQueue.global(qos: .userInitiated).async { [self] in
                 encodeLoop()
             }
             queue.asyncAfter(deadline: .now() + 12) { [weak self] in
                 guard let self, self.active, !self.mirrorReady, !self.configured else { return }
-                self.report("ZXMOTO 仪表未连接：请确认 iPhone 已加入仪表热点（iteAP 或 ZXMOTO-…）；若连接日志出现 Network is down，请重启 iPhone 后再试")
+                self.report("ZXMOTO 仪表未连接：请确认已加入仪表热点（iteAP 或 ZXMOTO-…），并查看连接日志里的 errno 提示")
             }
         }
 
@@ -244,26 +250,23 @@ final class EylinkOutput {
 
         func cancel() {
             lock.withLock { cancelled = true; acceptingFrames = false }
-            queue.async { [self] in
-                stopStartTimer()
-                if mirrorReady, let mirror {
-                    mirror.send(content: EylinkPacket.packet(function: EylinkPacket.mirrorStopFunction),
-                                completion: .contentProcessed { _ in })
+            stopStartTimer()
+            if let socket = mirrorSocket {
+                writeQueue.async {
+                    try? socket.write(EylinkPacket.packet(function: EylinkPacket.mirrorStopFunction))
+                    socket.close()
                 }
             }
-            networkQueue.async { [self] in
-                mirror?.cancel()
-                control?.cancel()
-            }
+            controlSocket?.close()
         }
 
         func close() {
             lock.withLock { acceptingFrames = false }
             stopStartTimer()
-            mirror?.cancel()
-            control?.cancel()
-            mirror = nil
-            control = nil
+            mirrorSocket?.close()
+            mirrorSocket = nil
+            controlSocket?.close()
+            controlSocket = nil
             decoder?.invalidate()
             decoder = nil
             encoder?.invalidate()
@@ -271,222 +274,179 @@ final class EylinkOutput {
             latest = nil
         }
 
-        // MARK: - EYLink 连接
+        // MARK: - EYLink 连接（BSD TCP，带 errno 诊断）
 
-        private func makeParameters(udp: Bool) -> NWParameters {
-            if udp {
-                // 回退路径：旧固件/BLE 分支走 UDP 11111。UDP 连接不建流，
-                // 每个 MIRROR_START/VIDEO_DATA 都是一个独立 datagram。
-                // 官方 DatagramSocket(11111) 会绑定本机 11111 再连接仪表；
-                // 某些仪表固件会固定向手机 11111 回 OK，因此这里也绑定同端口。
-                // 必须绑定到本机 Wi-Fi 地址，不能绑 0.0.0.0（NWConnection 不接受通配地址）。
-                let parameters = NWParameters.udp
-                if let localAddress, !localAddress.isEmpty,
-                   let localPort = NWEndpoint.Port(rawValue: 11111) {
-                    parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(localAddress),
-                                                                  port: localPort)
+        /// 本机绑定地址：优先使用已探测到的 Wi-Fi IPv4；没有时交给系统选路。
+        private var bindAddress: String {
+            guard let localAddress, !localAddress.isEmpty else { return "0.0.0.0" }
+            return localAddress
+        }
+
+        private func runMirror() {
+            while active {
+                do {
+                    let socket = try TailingSocket.create()
+                    mirrorSocket = socket
+                    mirrorPending.removeAll()
+                    mirrorAttempts += 1
+                    onLog("EYLink 镜像 TCP \(bindAddress) → \(targetAddress):11111 连接中（第 \(mirrorAttempts) 次）…")
+                    try socket.connect(localIP: bindAddress, remoteIP: targetAddress, port: 11111, timeout: 3)
+                    mirrorAttempts = 0
+                    mirrorReady = true
+                    report("EYLink 镜像通道已连接，正在请求仪表开启投屏…")
+                    onLog("EYLink 镜像 TCP 11111 已连接")
+                    beginStartTimer()
+                    readMirror(socket)
+                } catch {
+                    mirrorReady = false
+                    stopStartTimer()
+                    guard active else { return }
+                    onLog("EYLink 镜像连接失败：\(describeSocketError(error))")
+                    if Self.isPermissionError(error) { noteLocalNetworkBlocked() }
+                    if mirrorAttempts >= 3 {
+                        report("ZXMOTO 仪表 11111 连接失败：\(describeSocketError(error))")
+                        mirrorAttempts = 0
+                    }
                 }
-                return parameters
+                guard active else { return }
+                Thread.sleep(forTimeInterval: 2)
             }
-            let tcp = NWProtocolTCP.Options()
-            tcp.noDelay = true
-            tcp.enableKeepalive = true
-            tcp.keepaliveIdle = 5
-            tcp.connectionTimeout = 8
-            // 不要设置 requiredInterfaceType = .wifi：iOS 18/26 上强制接口类型
-            // 在本机 Wi-Fi 路径未被系统判定为“可用”时会直接返回
-            // POSIX 50 (Network is down)，连接连 TCP SYN 都发不出去。
-            // 目标是同网段/本机网段的私有地址，系统默认就会走 Wi-Fi。
-            return NWParameters(tls: nil, tcp: tcp)
         }
 
-        private func openMirror(udp: Bool = false) {
-            guard let port = NWEndpoint.Port(rawValue: 11111) else { return }
-            mirror?.cancel()
-            mirrorBuffer.removeAll()
-            mirrorReady = false
-            mirrorIsUDP = udp
-            startAttempts = 0
-            let connection = NWConnection(host: NWEndpoint.Host(targetAddress), port: port,
-                                          using: makeParameters(udp: udp))
-            mirror = connection
-            connection.stateUpdateHandler = { [weak self, weak connection] state in
-                guard let self, let connection else { return }
-                self.queue.async { self.mirrorStateChanged(state, connection: connection) }
+        private func mirrorNext(_ socket: TailingSocket, count: Int) throws -> [UInt8] {
+            var result: [UInt8] = []
+            if !mirrorPending.isEmpty {
+                let take = min(count, mirrorPending.count)
+                result.append(contentsOf: mirrorPending.prefix(take))
+                mirrorPending.removeFirst(take)
             }
-            connection.start(queue: networkQueue)
+            if result.count < count {
+                let rest = try socket.readExactly(count - result.count, timeout: 1)
+                result.append(contentsOf: rest)
+            }
+            return result
         }
 
-        private func openControl() {
-            // 控制通道：Constants.TCP_PORT_MESSAGE 默认 11113（不是 11112）。
-            guard let port = NWEndpoint.Port(rawValue: 11113) else { return }
-            let connection = NWConnection(host: NWEndpoint.Host(targetAddress), port: port,
-                                          using: makeParameters(udp: false))
-            control = connection
-            connection.stateUpdateHandler = { [weak self] state in
-                self?.queue.async { self?.controlStateChanged(state) }
-            }
-            connection.start(queue: networkQueue)
-        }
-
-        private func mirrorStateChanged(_ state: NWConnection.State, connection: NWConnection) {
-            guard active, mirror === connection else { return }
-            switch state {
-            case .ready:
-                mirrorReady = true
-                report("EYLink 镜像通道已连接，正在请求仪表开启投屏…")
-                if mirrorIsUDP {
-                    receiveUDPMirror()
-                } else {
-                    receiveMirror()
+        private func readMirror(_ socket: TailingSocket) {
+            while active, mirrorSocket === socket {
+                do {
+                    let head = try mirrorNext(socket, count: 2)
+                    if head[0] == 0x4F, head[1] == 0x4B {
+                        let body = try mirrorNext(socket, count: 11)
+                        let packet = [0x4F, 0x4B] + body
+                        queue.async { [weak self] in self?.handleOK(packet) }
+                    } else if head[0] == 0x54, head[1] == 0x50 {
+                        _ = try mirrorNext(socket, count: 13)
+                        onLog("EYLink 仪表使用 TP 旧格式，暂不支持")
+                    } else if head[0] == 0xAA, head[1] == 0xBB {
+                        let tail = try mirrorNext(socket, count: 2)
+                        guard tail[0] == 0xCC, tail[1] == 0x0F else { continue }
+                        let lengthBytes = try mirrorNext(socket, count: 8)
+                        let length = Int(lengthBytes[4]) | Int(lengthBytes[5]) << 8
+                            | Int(lengthBytes[6]) << 16 | Int(lengthBytes[7]) << 24
+                        guard length >= 0, length <= 2048 else { continue }
+                        if length > 0 {
+                            let payload = try mirrorNext(socket, count: length)
+                            queue.async { [weak self] in self?.handleHeartbeat(payload) }
+                        }
+                    } else {
+                        // 未知字节：丢掉一个继续同步，避免脏数据把后续 OK 包卡住。
+                        mirrorPending.insert(head[1], at: 0)
+                    }
+                } catch {
+                    if let text = error as? TailingError, case .timeout = text { continue }
+                    guard active, mirrorSocket === socket else { return }
+                    mirrorReady = false
+                    stopStartTimer()
+                    onLog("EYLink 镜像通道中断：\(describeSocketError(error))")
+                    return
                 }
-                beginStartTimer()
-            case .waiting(let error):
-                onLog("EYLink 等待网络：\(Self.describe(error))")
-                if Self.isNetworkDown(error) { noteLocalNetworkBlocked() }
-            case .failed(let error):
-                mirrorFailed(error)
-            case .cancelled:
-                mirrorReady = false
-            default:
-                break
             }
         }
 
-        private func controlStateChanged(_ state: NWConnection.State) {
-            guard active else { return }
-            switch state {
-            case .ready:
-                receiveControl()
-            case .waiting(let error):
-                onLog("EYLink 控制通道等待网络：\(Self.describe(error))")
-                if Self.isNetworkDown(error) { noteLocalNetworkBlocked() }
-            case .failed(let error):
-                onLog("EYLink 控制通道失败：\(error.localizedDescription)")
-            default:
-                break
+        private func runControl() {
+            while active {
+                do {
+                    let socket = try TailingSocket.create()
+                    controlSocket = socket
+                    try socket.connect(localIP: bindAddress, remoteIP: targetAddress, port: 11113, timeout: 3)
+                    onLog("EYLink 控制 TCP 11113 已连接")
+                    readControl(socket)
+                } catch {
+                    guard active else { return }
+                    onLog("EYLink 控制通道失败：\(describeSocketError(error))")
+                    if Self.isPermissionError(error) { noteLocalNetworkBlocked() }
+                }
+                guard active else { return }
+                Thread.sleep(forTimeInterval: 2)
             }
         }
 
-        private static func describe(_ error: Error?) -> String {
-            guard let error else { return "未知错误" }
-            if let networkError = error as? NWError {
-                switch networkError {
-                case .posix(let code): return "POSIX \(code.rawValue) (\(code))"
-                case .dns(let code): return "DNS \(code)"
-                case .tls(let status): return "TLS \(status)"
-                @unknown default: return String(describing: networkError)
+        private func readControl(_ socket: TailingSocket) {
+            while active, controlSocket === socket {
+                do {
+                    let head = try socket.readExactly(2, timeout: 1)
+                    guard head[0] == 0x45, head[1] == 0x59 else { continue }
+                    let lengths = try socket.readExactly(8, timeout: 2)
+                    let jsonLength = Int(lengths[0]) << 24 | Int(lengths[1]) << 16
+                        | Int(lengths[2]) << 8 | Int(lengths[3])
+                    let extraLength = Int(lengths[4]) << 24 | Int(lengths[5]) << 16
+                        | Int(lengths[6]) << 8 | Int(lengths[7])
+                    guard jsonLength >= 0, jsonLength <= 1 << 20,
+                          extraLength >= 0, extraLength <= 1 << 20 else { continue }
+                    var json = Data()
+                    if jsonLength > 0 { json = try socket.readExactly(jsonLength, timeout: 2) }
+                    if extraLength > 0 { _ = try socket.readExactly(extraLength, timeout: 2) }
+                    if let text = String(data: json, encoding: .utf8), !text.isEmpty {
+                        onLog("EYLink 控制消息：\(text.prefix(300))")
+                    }
+                } catch {
+                    if let text = error as? TailingError, case .timeout = text { continue }
+                    guard active, controlSocket === socket else { return }
+                    onLog("EYLink 控制通道中断：\(describeSocketError(error))")
+                    return
+                }
+            }
+        }
+
+        private func describeSocketError(_ error: Error) -> String {
+            if let socketError = error as? TailingError {
+                switch socketError {
+                case .system(let operation, let code):
+                    return "\(operation)失败 errno \(code)（\(Self.errnoText(code))）"
+                case .timeout(let operation):
+                    return "\(operation)超时"
+                case .closed:
+                    return "连接被关闭"
+                case .protocolFailure(let text):
+                    return text
                 }
             }
             return error.localizedDescription
         }
 
-        private static func isNetworkDown(_ error: Error?) -> Bool {
-            guard let networkError = error as? NWError else { return false }
-            if case .posix(let code) = networkError { return code == .ENETDOWN }
-            return false
+        private static func errnoText(_ code: Int32) -> String {
+            switch code {
+            case ECONNREFUSED: return "仪表端口未开放或被拒绝，可能需官方 App/BLE 先触发投屏"
+            case ETIMEDOUT: return "连接超时，目标 IP 无响应"
+            case EHOSTUNREACH: return "主机不可达"
+            case ENETUNREACH, ENETDOWN: return "网络不可达，请检查热点、网段与本地网络权限"
+            case EPERM: return "权限被系统拒绝，请检查 设置 → 隐私与安全性 → 本地网络"
+            case ECONNRESET: return "连接被重置"
+            default: return "系统错误 \(code)"
+            }
+        }
+
+        private static func isPermissionError(_ error: Error) -> Bool {
+            guard let socketError = error as? TailingError,
+                  case let .system(_, code) = socketError else { return false }
+            return code == EPERM || code == ENETUNREACH || code == ENETDOWN
         }
 
         private func noteLocalNetworkBlocked() {
             guard !reportedLocalNetworkHint else { return }
             reportedLocalNetworkHint = true
-            onLog("本地网络被系统拦截（Network is down / POSIX 50）：请到 设置 → 隐私与安全性 → 本地网络 确认 CarWithin 已允许；iOS 18/26 有“已授权仍报错”的已知问题，需重启 iPhone 后重试。")
-        }
-
-        private func receiveMirror() {
-            guard let connection = mirror else { return }
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, complete, error in
-                guard let self else { return }
-                if let data, !data.isEmpty {
-                    self.queue.async {
-                        guard self.mirror === connection else { return }
-                        self.consumeMirror(Array(data))
-                    }
-                }
-                if let error {
-                    self.queue.async { self.mirrorFailed(error, connection: connection) }
-                    return
-                }
-                if complete {
-                    self.queue.async { self.mirrorFailed(nil, connection: connection) }
-                    return
-                }
-                guard self.mirror === connection else { return }
-                self.receiveMirror()
-            }
-        }
-
-        private func receiveUDPMirror() {
-            guard let connection = mirror else { return }
-            connection.receiveMessage { [weak self] data, _, _, error in
-                guard let self else { return }
-                if let data, !data.isEmpty {
-                    self.queue.async {
-                        guard self.mirror === connection else { return }
-                        self.consumeMirror(Array(data), datagram: true)
-                    }
-                }
-                if let error {
-                    self.queue.async { self.mirrorFailed(error, connection: connection) }
-                    return
-                }
-                guard self.mirror === connection else { return }
-                self.receiveUDPMirror()
-            }
-        }
-
-        private func mirrorFailed(_ error: Error?, connection: NWConnection? = nil) {
-            guard active else { return }
-            if let connection, mirror !== connection { return }
-            mirrorReady = false
-            stopStartTimer()
-            if !mirrorIsUDP, !configured, !triedUDPFallback {
-                triedUDPFallback = true
-                report("TCP 11111 无响应，回退 UDP 11111…")
-                openMirror(udp: true)
-                return
-            }
-            let reason = error?.localizedDescription ?? "连接已关闭"
-            report("ZXMOTO 镜像连接断开：\(reason)")
-        }
-
-        private func consumeMirror(_ bytes: [UInt8], datagram: Bool = false) {
-            mirrorBuffer.append(contentsOf: bytes)
-            defer {
-                // UDP 每个 datagram 是完整的 EYLink 包；解析完仍有余量就清掉，
-                // 避免把下一个包的字节拼到上一个包后面。
-                if datagram { mirrorBuffer.removeAll() }
-            }
-            while true {
-                guard mirrorBuffer.count >= 2 else { return }
-                if mirrorBuffer[0] == 0x4F, mirrorBuffer[1] == 0x4B {
-                    guard mirrorBuffer.count >= 13 else { return }
-                    let packet = Array(mirrorBuffer.prefix(13))
-                    mirrorBuffer.removeFirst(13)
-                    handleOK(packet)
-                } else if mirrorBuffer[0] == 0x54, mirrorBuffer[1] == 0x50 {
-                    guard mirrorBuffer.count >= 15 else { return }
-                    mirrorBuffer.removeFirst(15)
-                    onLog("EYLink 仪表使用 TP 旧格式，暂不支持")
-                } else if mirrorBuffer[0] == 0xAA, mirrorBuffer[1] == 0xBB {
-                    guard mirrorBuffer.count >= 4 else { return }
-                    // 官方把 AA BB CC 0F 当作 ACK 帧头，其余 AA BB 前缀按脏字节丢弃。
-                    guard mirrorBuffer[2] == 0xCC, mirrorBuffer[3] == 0x0F else {
-                        mirrorBuffer.removeFirst()
-                        continue
-                    }
-                    guard mirrorBuffer.count >= 12 else { return }
-                    let length = Int(mirrorBuffer[8]) | Int(mirrorBuffer[9]) << 8
-                        | Int(mirrorBuffer[10]) << 16 | Int(mirrorBuffer[11]) << 24
-                    guard length >= 0, length <= 2048, mirrorBuffer.count >= 12 + length else { return }
-                    let payload = Array(mirrorBuffer[(12)..<(12 + length)])
-                    mirrorBuffer.removeFirst(12 + length)
-                    handleHeartbeat(payload)
-                } else {
-                    // 未知字节：丢掉一个继续同步，避免脏数据把后续 OK 包卡住。
-                    mirrorBuffer.removeFirst()
-                }
-            }
+            onLog("本地网络可能被系统拦截（errno \(EPERM)/\(ENETUNREACH)/\(ENETDOWN)）：请到 设置 → 隐私与安全性 → 本地网络 确认 CarWithin 已允许；iOS 18/26 有“已授权仍报错”的已知问题，可重启 iPhone 后再试。")
         }
 
         private func handleOK(_ bytes: [UInt8]) {
@@ -558,18 +518,11 @@ final class EylinkOutput {
         }
 
         private func sendMirrorStart() {
-            guard active, !configured, mirrorReady, let mirror else { return }
+            guard active, !configured, mirrorReady, let socket = mirrorSocket else { return }
             startAttempts += 1
             if startAttempts > 15 {
-                if !mirrorIsUDP, !triedUDPFallback, !configured {
-                    triedUDPFallback = true
-                    startAttempts = 0
-                    report("TCP 11111 无响应，回退 UDP 11111…")
-                    openMirror(udp: true)
-                    return
-                }
                 stopStartTimer()
-                report("仪表未响应投屏请求，请重启仪表后再试")
+                report("仪表未响应投屏请求（已重发 15 次 MIRROR_START），请确认仪表在投屏导航页面")
                 return
             }
             if startAttempts == 1 {
@@ -579,46 +532,14 @@ final class EylinkOutput {
             // 仪表心跳里的 carTime 用同一条时间轴，否则会永久进入“只发关键帧”的追帧模式。
             startTime = ProcessInfo.processInfo.systemUptime
             waitingForKeyFrameAfterLag = false
-            mirror.send(content: EylinkPacket.mirrorStart(width: requestWidth, height: requestHeight),
-                        completion: .contentProcessed { _ in })
-        }
-
-        // MARK: - 控制通道（只读日志）
-
-        private func receiveControl() {
-            guard let control else { return }
-            control.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, complete, error in
-                guard let self else { return }
-                if let data, !data.isEmpty {
-                    self.queue.async { self.consumeControl(Array(data)) }
-                }
-                if error != nil || complete { return }
-                self.receiveControl()
+            let packet = EylinkPacket.mirrorStart(width: requestWidth, height: requestHeight)
+            writeQueue.async { [weak self] in
+                guard let self, self.active, self.mirrorSocket === socket else { return }
+                do { try socket.write(packet) }
+                catch { self.onLog("EYLink MIRROR_START 发送失败：\(self.describeSocketError(error))") }
             }
-        }
-
-        private func consumeControl(_ bytes: [UInt8]) {
-            controlBuffer.append(contentsOf: bytes)
-            while controlBuffer.count >= 10 {
-                guard controlBuffer[0] == 0x45, controlBuffer[1] == 0x59 else {
-                    controlBuffer.removeFirst()
-                    continue
-                }
-                let jsonLength = Int(controlBuffer[2]) << 24 | Int(controlBuffer[3]) << 16
-                    | Int(controlBuffer[4]) << 8 | Int(controlBuffer[5])
-                let extraLength = Int(controlBuffer[6]) << 24 | Int(controlBuffer[7]) << 16
-                    | Int(controlBuffer[8]) << 8 | Int(controlBuffer[9])
-                guard jsonLength >= 0, jsonLength <= 1 << 20, extraLength >= 0, extraLength <= 1 << 20 else {
-                    controlBuffer.removeFirst()
-                    continue
-                }
-                let total = 10 + jsonLength + extraLength
-                guard controlBuffer.count >= total else { return }
-                let json = Array(controlBuffer[10..<(10 + jsonLength)])
-                controlBuffer.removeFirst(total)
-                if let text = String(bytes: json, encoding: .utf8), !text.isEmpty {
-                    onLog("EYLink 控制消息：\(text.prefix(300))")
-                }
+            if startAttempts == 1 {
+                onLog("EYLink 已发送 MIRROR_START（\(requestWidth)×\(requestHeight)，等待仪表 OK）")
             }
         }
 
@@ -680,7 +601,7 @@ final class EylinkOutput {
                 return true
             }
             guard shouldSend else { return }
-            guard let mirror, mirrorReady else {
+            guard let socket = mirrorSocket, mirrorReady else {
                 lock.withLock { inFlight -= 1 }
                 return
             }
@@ -691,20 +612,20 @@ final class EylinkOutput {
                 lastSizeReport = now
                 let landscapeWidth = max(requestWidth, requestHeight)
                 let landscapeHeight = min(requestWidth, requestHeight)
-                mirror.send(content: EylinkPacket.widthHeight(width: landscapeWidth, height: landscapeHeight),
-                            completion: .contentProcessed { _ in })
+                let report = EylinkPacket.widthHeight(width: landscapeWidth, height: landscapeHeight)
+                writeQueue.async { [weak self] in
+                    guard let self, self.active, self.mirrorSocket === socket else { return }
+                    try? socket.write(report)
+                }
             }
             let packet = EylinkPacket.video(frame.data, timestamp: timestamp)
-            mirror.send(content: packet, completion: .contentProcessed { [weak self] error in
+            writeQueue.async { [weak self] in
                 guard let self else { return }
-                self.lock.withLock { self.inFlight -= 1 }
-                if let error {
-                    self.queue.async {
-                        guard self.active else { return }
-                        self.onLog("EYLink 视频发送失败：\(error.localizedDescription)")
-                    }
-                }
-            })
+                defer { self.lock.withLock { self.inFlight -= 1 } }
+                guard self.active, self.mirrorSocket === socket else { return }
+                do { try socket.write(packet) }
+                catch { self.onLog("EYLink 视频发送失败：\(self.describeSocketError(error))") }
+            }
         }
 
         // MARK: - H.264 解码 / 编码（与 CfmotoOutput 相同的管线）

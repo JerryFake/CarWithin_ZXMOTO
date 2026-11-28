@@ -3,7 +3,7 @@
 这个分支给 CarWithin 增加了一个实验性的 **ZXMOTO 仪表**输出：**500RR（5 寸）**与 **820R（6.2 寸 TFT，实际尺寸以仪表 `OK` 包为准）** 共用同一套 EYLink 方案，路径与春风（PXC）、极核（Zeeho）不同：
 
 > 500RR 官方 App 的“投屏导航”调用的是 **EYLink / EryaNet SDK**，不是标准 CarLife，也不是春风 PXC。
-> 手机加入仪表热点（`iteAP` 或 `ZXMOTO-…`）后，连接仪表网关（手机网段的 `.1`，常见 `192.168.21.1` 或 `192.168.43.1`）的 **TCP 11111（镜像，官方无蓝牙时就是这条路）**、**UDP 11111（旧固件回退）** 和 **TCP 11113（控制）**。逐字节的逆向记录见 [docs/ZXMOTO-EYLINK-PROTOCOL.md](docs/ZXMOTO-EYLINK-PROTOCOL.md)。
+> 手机加入仪表热点（`iteAP` 或 `ZXMOTO-…`）后，连接仪表网关（手机网段的 `.1`，常见 `192.168.21.1` 或 `192.168.43.1`）的 **TCP 11111（镜像，官方无蓝牙时就是这条路）** 和 **TCP 11113（控制）**。逐字节的逆向记录见 [docs/ZXMOTO-EYLINK-PROTOCOL.md](docs/ZXMOTO-EYLINK-PROTOCOL.md)。
 
 协议是通过反编译 ZXMOTO Android v1.4.5（`com.zxjc`）中的 `com.eryanet.ite.*` 发送端还原的。CarWithin 现在按同一套包格式，把 CarPlay 画面重新编码成 H.264 后发给仪表。
 
@@ -18,7 +18,7 @@
 - 新增 `App/EylinkOutput.swift`
   - 解析仪表 `OK` 包下发的画面尺寸、帧率、码率；
   - 按 EYLink 12 字节包头封装 `MIRROR_START`、`VIDEO_DATA`、`MIRROR_STOP`；
-  - 镜像默认走 TCP 11111（官方 Android App 无蓝牙时就是 TCP），无响应自动回退 UDP 11111；控制 TCP 11113（只读日志）；
+  - 镜像走 TCP 11111（官方 Android App 无蓝牙时就是 TCP；网络层用 BSD socket 直连，连接失败会在日志打印 errno）；控制 TCP 11113（只读日志）；
   - CarPlay H.264 → 解码 → 缩放/黑边 → 按仪表尺寸重新编码 → 逐帧发送；
   - 关键帧恢复、发送积压限流、仪表时钟追帧。
 - `App/ReceiverConfiguration.swift`
@@ -149,7 +149,7 @@ AA BB CC <func> 00 00 00 00 <uint32LE payloadLen> <payload>
 - `func 5` = `MIRROR_STOP`，无 payload（12 字节空包）；
 - `func 6` = `WIDTH_HEIGHT`，payload = `uint16LE w + uint16LE h`（官方每 2s 发一次，本实现没有用到）。
 
-`MIRROR_START` 每 500ms 重发一次，最多 15 次；TCP 静默无响应时自动回退 UDP 11111 再试一轮；收到 `OK` 后停止。
+`MIRROR_START` 每 500ms 重发一次，最多 15 次；TCP 连接失败会记录 errno 并每 2 秒重连；收到 `OK` 后停止。
 
 ### 4.3 仪表 `OK` 包（13 字节）
 
@@ -171,8 +171,8 @@ AA BB CC <func> 00 00 00 00 <uint32LE payloadLen> <payload>
 
 ## 5. 已知限制
 
-- **未做 BLE/扫码握手**：官方 App 先通过 BLE/扫码把仪表切到投屏态；本实现只走手动 Wi-Fi。无蓝牙时官方 Android 走 TCP 11111，本实现同样以 TCP 11111 为主、UDP 11111 回退。
-- **UDP 大包**：H.264 关键帧可能超过单个 Wi-Fi MTU，依赖 IP 分片；若仪表丢大包，需要改小关键帧或让仪表协商更低码率。
+- **未做 BLE/扫码握手**：官方 App 先通过 BLE/扫码把仪表切到投屏态；本实现只走手动 Wi-Fi。无蓝牙时官方 Android 走 TCP 11111，本实现同样只走 TCP 11111（v3 起改用 BSD socket，连接日志带 errno）。
+- **大关键帧**：H.264 关键帧较大时依赖 TCP 分段；仪表处理慢会积压，本实现用 inFlight 上限和关键帧追帧控制。
 - **未实车验证**：仪表是否接受第三方发送端、`OK` 尺寸是否与 500RR/820R 5 寸一致，需要上车测试。
 - **没有音频**：和 CarWithin 其他仪表输出一样，声音留在 iPhone/蓝牙。
 - **控制通道未实现业务握手**：只读日志；如果仪表要求 11113 上先发特定 JSON，需要按实车日志补。

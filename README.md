@@ -148,8 +148,8 @@ iPhone 加入仪表 Wi-Fi，在「当前输出」选择对应春风尺寸，开�
 ZXMOTO 500RR 和 820R 的“投屏导航”使用 EYLink / EryaNet，不是 CarLife 或春风 PXC。iPhone 加入仪表
 热点（常见 `iteAP`、`iteAP-xxxx` 或 `ZXMOTO-…`）后，在「当前输出」选择「ZXMOTO → 张雪 500RR 5 寸 / 张雪 820R」，
 仪表 IP 可留空（按手机 IP 自动推导同网段 `.1`，已知网段有 192.168.21.x / 192.168.43.x / 192.168.1.x），
-在仪表打开投屏导航，再启动 CarPlay。镜像主通道是 TCP 11111（官方 Android App 无蓝牙时的路径），
-无响应回退 UDP 11111，控制通道 TCP 11113，实际画面尺寸由仪表 `OK` 包协商。协议由 ZXMOTO App 逆向还原，
+在仪表打开投屏导航，再启动 CarPlay。镜像主通道是 TCP 11111（官方 Android App 无蓝牙时的路径；网络层用 BSD socket 直连，连接失败会打印 errno），
+控制通道 TCP 11113，实际画面尺寸由仪表 `OK` 包协商。协议由 ZXMOTO App 逆向还原，
 官方 App 的 BLE/扫码握手尚未实现；若手动连接后一直停在“正在请求仪表开启投屏…”，需要先补 BLE 流程或
 先用官方 App 触发仪表进入投屏态。iOS 18/26 有本地网络权限已知问题（日志显示 `POSIX 50 / Network is down`），
 首次安装后需允许“本地网络”并**重启一次 iPhone**再测试；本适配尚未实车验证。

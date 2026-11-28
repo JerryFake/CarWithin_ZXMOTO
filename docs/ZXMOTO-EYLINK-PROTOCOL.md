@@ -7,6 +7,7 @@
 - 仪表 WiFi 热点：`iteAP` 或 `iteAP-xxxx`（手册提示加入该 WiFi；AP 网段 192.168.43.0/24）。
 - 仪表 IP：`192.168.43.1`（Constants.SERVER_IP）。
 - 镜像通道：**TCP 11111**（默认 `R2.id.bnav_enlarge_bottom_shadow=11111`），也支持 UDP 11111（Android 仅在蓝牙老设备回退时用）。
+  > 本仓库的 CarWithin 实现只走 TCP 11111（BSD socket，连接失败打印 errno），不实现 UDP 回退。
 - 控制消息通道：TCP 11113（默认 `TCP_PORT_MESSAGE=11113`；BLE/二维码协商可改，二维码 JSON 的 `port1`=镜像口、`port2`=控制口）。
 - Android 连接时绑定本地 p2p*/wlan* 网卡（与 192.168.43.1 同网段的本地 IP）。iOS 加入该 WiFi 后默认路由即可。
 
