@@ -460,6 +460,8 @@ final class EylinkOutput {
             let landscapeHeight = value(8)
             let fps = Int(bytes[10])
             let bitrateKbps = value(11)
+            onLog("EYLink OK 原始字节：\(bytes.map { String(format: "%02X", $0) }.joined(separator: " "))")
+            onLog("EYLink OK 参数：portrait \(portraitWidth)×\(portraitHeight)，landscape \(landscapeWidth)×\(landscapeHeight)，fps \(fps)，\(bitrateKbps) kbps")
             let width = landscapeWidth > 0 && landscapeHeight > 0 ? landscapeWidth : portraitWidth
             let height = landscapeWidth > 0 && landscapeHeight > 0 ? landscapeHeight : portraitHeight
             guard width >= 160, height >= 160, fps > 0 else {
@@ -479,6 +481,7 @@ final class EylinkOutput {
             encoder = nil
             stopStartTimer()
             report("仪表已就绪 · \(encodeWidth)×\(encodeHeight) · \(encodedFPS) FPS")
+            onLog("EYLink 编码参数：\(encodeWidth)×\(encodeHeight) @ \(encodedFPS) FPS，\(encodedBitrate) bps（profile 请求 \(profile.width)×\(profile.height)）")
             requestKeyframe()
         }
 
@@ -489,11 +492,18 @@ final class EylinkOutput {
             return nil
         }
 
+        private var loggedRawHeartbeat = false
+
         private func handleHeartbeat(_ payload: [UInt8]) {
             guard let text = String(bytes: payload, encoding: .utf8),
                   let data = text.data(using: .utf8),
                   let object = try? JSONSerialization.jsonObject(with: data),
                   let json = object as? [String: Any] else { return }
+            if !loggedRawHeartbeat {
+                loggedRawHeartbeat = true
+                let preview = text.count > 300 ? String(text.prefix(300)) : text
+                onLog("EYLink 心跳原文：\(preview)")
+            }
             if let timestamp = Self.eylinkInteger(json["timestamp"]) {
                 carTime = timestamp
                 lastCarTimeAt = ProcessInfo.processInfo.systemUptime
