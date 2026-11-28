@@ -2299,7 +2299,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         log(CWL("收到内存警告，当前占用 {1} MB", [String(describing: currentMemoryMB())]))
     }
 
-    @objc private func copyLog() { UIPasteboard.general.string = lines.joined(separator: "\n") }
+    @objc private func copyLog() {
+        // 优先复制写入文件的日志（含上次运行），这样 App 被系统终止后重启也能拿到完整记录。
+        let saved = LocalDiagnosticLog.savedLogText()
+        UIPasteboard.general.string = saved.isEmpty ? lines.joined(separator: "\n") : saved
+    }
     private func log(_ message: String) {
         let timestamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
         lines.append("\(timestamp)  \(message)"); if lines.count > 200 { lines.removeFirst(lines.count - 200) }
@@ -3552,9 +3556,20 @@ extension ReceiverViewController {
     fileprivate func logPage() -> SettingsPageController {
         let controller = page(CWL("日志")) { [unowned self] in
             [
-                SettingsSection(footer: CWL("最近 200 条，不含 Wi-Fi 密码和 MFi 私钥。"), [.view(logView)]),
+                SettingsSection(footer: CWL("屏幕只显示本次运行最近 200 条。完整日志另存在 文件 App › 我的 iPhone › CarWithin › Diagnostics，App 被系统终止后重启仍可读取；不含 Wi-Fi 密码和 MFi 私钥。"), [.view(logView)]),
                 SettingsSection([.action(CWL("复制日志"), icon: ("doc.on.doc.fill", .systemBlue)) { [unowned self] in
-                    self.copyLog(); self.alert(CWL("已复制"), CWL("日志已复制到剪贴板。"))
+                    self.copyLog(); self.alert(CWL("已复制"), CWL("已复制到剪贴板（含上次运行时为完整日志尾部）。"))
+                }, .action(CWL("载入已保存日志"), icon: ("clock.arrow.circlepath", .systemBlue)) { [unowned self] in
+                    let saved = LocalDiagnosticLog.savedLogText()
+                    guard !saved.isEmpty else {
+                        self.alert(CWL("暂无已保存日志"), CWL("本次运行还没有写入文件日志。"))
+                        return
+                    }
+                    self.logView.text = saved
+                    if !saved.isEmpty {
+                        self.logView.scrollRangeToVisible(NSRange(location: self.logView.text.utf16.count - 1, length: 1))
+                    }
+                    self.alert(CWL("已载入已保存日志"), CWL("包含本次与上次运行（最近 256 KB）。"))
                 }, .action(CWL("导出诊断日志"), icon: ("square.and.arrow.up", .systemBlue)) { [unowned self] in
                     LocalDiagnosticLog.export { [weak self] url in
                         guard let self, let url else { return }
@@ -3571,6 +3586,10 @@ extension ReceiverViewController {
         logView.constraints.filter { $0.firstAttribute == .height }.forEach { $0.constant = 380 }
         controller.onAppear = { [unowned self] in
             self.logView.text = self.lines.joined(separator: "\n")
+            if self.logView.text.isEmpty {
+                // 刚启动时内存日志为空：自动载入上次运行写入文件的日志，避免“看起来被清空”。
+                self.logView.text = LocalDiagnosticLog.savedLogText(maxBytes: 64 * 1024)
+            }
             if !self.logView.text.isEmpty { self.logView.scrollRangeToVisible(NSRange(location: self.logView.text.utf16.count - 1, length: 1)) }
         }
         return controller

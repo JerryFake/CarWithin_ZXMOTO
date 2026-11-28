@@ -3,7 +3,7 @@ import Foundation
 /// Bounded, on-device diagnostics. No network upload; exclude logs from backups.
 enum LocalDiagnosticLog {
     private static let queue = DispatchQueue(label: "CarWithin.diagnostic-log", qos: .utility)
-    private static let maximumBytes = 512 * 1024
+    private static let maximumBytes = 1024 * 1024
     private static var directory: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Diagnostics", isDirectory: true)
     }
@@ -19,12 +19,32 @@ enum LocalDiagnosticLog {
     /// `current.log` 的绝对路径（崩溃信号处理器用 C 字符串预先打开它）。
     static var filePath: String { directory.appendingPathComponent("current.log").path }
 
+    /// 已写入文件的日志尾部（本次 + 上次运行）。App 被系统终止后重启仍可读取。
+    static func savedLogText(maxBytes: Int = 256 * 1024) -> String {
+        var data = Data()
+        for name in ["previous.log", "current.log"] {
+            if let part = try? Data(contentsOf: directory.appendingPathComponent(name)) {
+                data.append(part)
+            }
+        }
+        guard !data.isEmpty else { return "" }
+        let start = max(0, data.count - maxBytes)
+        return String(decoding: data.subdata(in: start..<data.count), as: UTF8.self)
+    }
+
+    /// 上次运行写入文件的最后一行，用于启动时记录“上次是怎么停的”（崩溃信号 / 后台心跳）。
+    static func lastSavedLine(maxBytes: Int = 8192) -> String? {
+        guard let data = try? Data(contentsOf: directory.appendingPathComponent("current.log")), !data.isEmpty else { return nil }
+        let text = String(decoding: data.suffix(maxBytes), as: UTF8.self)
+        return text.split(separator: "\n").last.map(String.init)
+    }
+
     private static func write(_ line: String) {
         do {
             var folder = directory
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             var values = URLResourceValues(); values.isExcludedFromBackup = true
-            try folder.setResourceValues(values)
+            try? folder.setResourceValues(values)
             let file = folder.appendingPathComponent("current.log")
             if let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size >= maximumBytes {
                 let previous = folder.appendingPathComponent("previous.log")
@@ -39,6 +59,7 @@ enum LocalDiagnosticLog {
             } else {
                 let handle = try FileHandle(forWritingTo: file); defer { try? handle.close() }
                 try handle.seekToEnd(); try handle.write(contentsOf: bytes)
+                try? handle.synchronize()
             }
         } catch { /* Diagnostics must not stop a projection session. */ }
     }

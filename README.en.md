@@ -161,7 +161,10 @@ long playback, lock-screen continuation and the 500RR still need validation. To 
 the iPhone is locked, enable Settings › General › CarPlay › CarWithin › Allow CarPlay While Locked and
 Settings › General › Picture in Picture › Start PiP Automatically, and keep "Keep running when locked
 and in the background" on inside the app. The app writes a background heartbeat log every 30 seconds
-and a `CRASH` line on fatal failures, which helps tell an iOS policy stop from an app termination.
+and a `CRASH` line on fatal failures. Logs also persist in Files › On My iPhone › CarWithin › Diagnostics
+(up to about 2 MB, kept after the app is terminated), so after a restart you can open
+Settings › Diagnostics & Experiments › Logs › "Load saved logs" to review the previous run; the app also
+records the previous run's last line at launch. This helps tell an iOS policy stop from memory reclaim or a crash.
 The default build does not embed
 an MFi identity; after installation you still import `certificate.p7b`, `leaf.cer`, and
 `private.x963` in the app. The CarPlay accessory authentication itself cannot be removed.

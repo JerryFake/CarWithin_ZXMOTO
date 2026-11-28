@@ -16,7 +16,11 @@ enum CrashLog {
         installed = true
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        let previousTail = LocalDiagnosticLog.lastSavedLine()
         LocalDiagnosticLog.appendSync("App 启动：\(version) (\(build))，iOS \(UIDevice.current.systemVersion)，\(UIDevice.current.model)")
+        if let previousTail {
+            LocalDiagnosticLog.appendSync("上次运行最后一行：\(previousTail)")
+        }
         pathCString = strdup(LocalDiagnosticLog.filePath)
         NSSetUncaughtExceptionHandler { exception in
             let symbols = exception.callStackSymbols.prefix(25).joined(separator: " | ")
