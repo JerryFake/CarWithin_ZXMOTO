@@ -418,6 +418,8 @@ final class EylinkOutput {
                     return "\(operation)超时"
                 case .closed:
                     return "连接被关闭"
+                case .channel(let name, let error):
+                    return "\(name)：\(error.localizedDescription)"
                 case .protocolFailure(let text):
                     return text
                 }
