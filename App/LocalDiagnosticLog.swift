@@ -33,7 +33,7 @@ enum LocalDiagnosticLog {
             }
             // Defensive redaction for accidentally interpolated credentials in future logs.
             let clean = line.replacingOccurrences(of: #"(?i)(password|pwd|privateKey|pairingKey)\s*[=:]\s*[^\s,}]+"#, with: "$1=<redacted>", options: .regularExpression)
-            let bytes = Data((clean.prefix(8192) + "\n").utf8)
+            let bytes = Data((String(clean.prefix(8192)) + "\n").utf8)
             if !FileManager.default.fileExists(atPath: file.path) {
                 try bytes.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             } else {

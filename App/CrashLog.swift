@@ -34,7 +34,10 @@ enum CrashLog {
         for (number, text) in signals {
             let bytes = Array("\(text)\n".utf8)
             let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bytes.count)
-            buffer.initialize(from: bytes, count: bytes.count)
+            bytes.withUnsafeBufferPointer { pointer in
+                guard let base = pointer.baseAddress else { return }
+                buffer.initialize(from: base, count: bytes.count)
+            }
             messages[number] = (buffer, bytes.count)
             signal(number, crashSignalHandler)
         }
