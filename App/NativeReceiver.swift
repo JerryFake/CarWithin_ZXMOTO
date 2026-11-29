@@ -365,6 +365,17 @@ final class NativeReceiver {
             }
         }
     }
+    /// 系统媒体遥控（蓝牙媒体键/车把按键）→ CarPlay 多媒体 HID。
+    func pressMedia(_ key: CarPlayInfo.MediaKey) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard let media = self.activeMedia else {
+                self.log(CWL("CarPlay 尚未连接，无法发送媒体键"))
+                return
+            }
+            media.pressHID(CarPlayInfo.HID.media, Data([key.rawValue]), release: Data([0]))
+        }
+    }
     /// Day/night appearance for CarPlay. Remembered across sessions and sent once the event channel is up.
     func setNightMode(_ night: Bool) {
         queue.async { [weak self] in

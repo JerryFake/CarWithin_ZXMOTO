@@ -292,8 +292,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private lazy var pictureInPicture = CarPlayPictureInPicture(surface: videoSurface)
     private let keepAlive = BackgroundKeepAlive()
     private let keepAliveSwitch = UISwitch()
+    private let remoteMediaSwitch = UISwitch()
     private var backgroundHeartbeat: Timer?
     private var backgroundSince: Date?
+    private let remoteMedia = RemoteMediaBridge()
     private let headUnitOutput = ChoiceMenu(items: HeadUnitOutput.menuOrder.map(\.title))
     private enum HeadUnitOutput: Int {
         // Persisted in headUnitOutputV2. Append new modes after existing values.
@@ -934,6 +936,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         wifiPathMonitor.start(queue: DispatchQueue(label: "CarWithin.wifiPath"))
         loadIdentity()
         loadWiFiPassword()
+        // 车把/蓝牙媒体键 → CarPlay 多媒体 HID：仅在 CarPlay 运行时转发。
+        remoteMedia.install(isActive: { [weak self] in (self?.running ?? false) && (self?.remoteMediaSwitch.isOn ?? false) },
+            onKey: { [weak self] key in
+            guard let self, self.running else { return }
+            self.receiver.pressMedia(key)
+        }, onLog: { [weak self] message in self?.log(message) })
         modeChanged()
         #if targetEnvironment(macCatalyst)
         log(CWL("正在 Mac Catalyst 上运行原生 UIKit 接收端"))
@@ -1129,6 +1137,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         UserDefaults.standard.set(keepAliveSwitch.isOn, forKey: "backgroundKeepAlive")
         if !keepAliveSwitch.isOn { keepAlive.stop() }
         else if running, UIApplication.shared.applicationState == .active { keepAlive.start() }
+    }
+    @objc private func remoteMediaChanged() {
+        UserDefaults.standard.set(remoteMediaSwitch.isOn, forKey: "remoteMediaBridge")
+        log(remoteMediaSwitch.isOn
+            ? CWL("车把媒体键桥接已开启")
+            : CWL("车把媒体键桥接已关闭，媒体键交还系统"))
     }
     @objc private func appearanceChanged() {
         UserDefaults.standard.set(appearanceControl.selectedSegmentIndex, forKey: "carPlayAppearance")
@@ -2415,6 +2429,8 @@ extension ReceiverViewController {
         pictureInPictureTiming.addTarget(self, action: #selector(pictureInPictureTimingChanged), for: .valueChanged)
         keepAliveSwitch.isOn = defaults.object(forKey: "backgroundKeepAlive") as? Bool ?? true
         keepAliveSwitch.addTarget(self, action: #selector(keepAliveChanged), for: .valueChanged)
+        remoteMediaSwitch.isOn = defaults.object(forKey: "remoteMediaBridge") as? Bool ?? true
+        remoteMediaSwitch.addTarget(self, action: #selector(remoteMediaChanged), for: .valueChanged)
         let savedOutput = defaults.object(forKey: "headUnitOutputV2") as? Int
         let previousOutput = defaults.object(forKey: "headUnitOutput") as? Int
         let legacyOutput: HeadUnitOutput = defaults.bool(forKey: "carLifeEnabled") ? .carLife : .browser
@@ -3244,6 +3260,7 @@ extension ReceiverViewController {
             case .zxmoto500rr, .zxmoto820r:
                 return [SettingsSection(headUnitOutput.selectedTitle, footer: "iPhone 加入 ZXMOTO 仪表 Wi-Fi（热点名一般是 iteAP 或 ZXMOTO-…），在仪表打开投屏导航后启动 CarPlay。500RR 与 820R 都走同一套 EYLink 协议：镜像走 TCP 11111（BSD socket 直连，失败会打印 errno），控制 TCP 11113；网关默认取手机 IP 网段的 .1（常见 192.168.21.1 或 192.168.43.1）。仪表 OK 实测镜像窗口 800×368 @ 30 FPS；CarPlay 画布按 1600×736 声明后精确缩小 0.5，画面铺满无黑边。BLE 扫码握手暂未实现，若手动连接无画面请提交日志。锁屏续投需在 iOS 打开「CarPlay 锁定时允许」和「自动开启画中画」，并保持下方后台开关开启。", [
                     .field(CWL("仪表 IP 地址"), eylinkAddressField, placeholder: "192.168.43.1"),
+                    .control(CWL("车把媒体键控制 CarPlay"), icon: ("music.note", .systemPink), remoteMediaSwitch),
                     .action(CWL("重置 EYLink 连接"), icon: ("arrow.clockwise", .systemOrange)) { [unowned self] in
                         self.receiver.reconnectEylinkLink()
                         self.updateEylinkStatus(CWL("已手动重置 EYLink 链路，正在重连…"))
