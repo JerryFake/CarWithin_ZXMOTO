@@ -697,7 +697,9 @@ final class EylinkOutput {
                     }
                     self.onLog("EYLink 视频发送失败：\(self.describeSocketError(error))")
                     if streak >= 3 {
-                        self.queue.async { [self] in reconnectStream(reason: "连续 \(streak) 次视频写入失败") }
+                        self.queue.async { [self] in
+                            self.reconnectStream(reason: "连续 \(streak) 次视频写入失败")
+                        }
                     }
                 }
             }
