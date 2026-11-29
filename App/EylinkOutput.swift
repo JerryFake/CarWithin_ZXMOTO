@@ -234,12 +234,6 @@ final class EylinkOutput {
         private var sendErrorStreak = 0
         private var lastReconnect: TimeInterval = -Double.infinity
         private var reconnectCount = 0
-        /// v10：仪表心跳连续变慢时先做“轻度重握手”（同一 TCP 连接上补发 MIRROR_STOP/MIRROR_START），
-        /// 让仪表重新打开镜像窗口；比重建 socket 快，也不打断 CarPlay 侧管线。
-        private var dashGapBreaches = 0
-        private var maxDashGap: TimeInterval = 0
-        private var lastRehandshake: TimeInterval = -Double.infinity
-        private var rehandshakeCount = 0
 
         init(queue: DispatchQueue, localAddress: String?, targetAddress: String, profile: EylinkProfile,
              onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
@@ -542,16 +536,9 @@ final class EylinkOutput {
             let now = ProcessInfo.processInfo.systemUptime
             if lastDashHeartbeat > 0 {
                 let gap = now - lastDashHeartbeat
-                maxDashGap = max(maxDashGap, gap)
                 if gap > 6, now - lastGapHintLog > 10 {
                     lastGapHintLog = now
                     onLog(String(format: "EYLink 仪表心跳间隔异常：%.1f 秒（正常约 2 秒），仪表侧可能卡顿", gap))
-                }
-                // 连续两次间隔 >8 秒：判断仪表侧镜像窗口开始挂死，先补发 MIRROR_STOP/MIRROR_START。
-                dashGapBreaches = gap > 8 ? dashGapBreaches + 1 : 0
-                if dashGapBreaches >= 2, configured, mirrorReady, now - lastRehandshake > 30 {
-                    onLog(String(format: "EYLink 仪表心跳连续变慢（上次间隔 %.1f 秒），补发 MIRROR_STOP/MIRROR_START 重新打开镜像窗口…", gap))
-                    startRehandshake()
                 }
             }
             lastDashHeartbeat = now
@@ -568,36 +555,6 @@ final class EylinkOutput {
             if let version = json["ver"] as? String, !version.isEmpty {
                 onLog("EYLink 仪表心跳 ver=\(version)")
             }
-        }
-
-        /// v10：心跳连续变慢时先做“轻度重握手”——同一 TCP 连接上补发 MIRROR_STOP 再重发 MIRROR_START，
-        /// 让仪表重新打开镜像窗口。若 15 次 MIRROR_START 仍无 OK，sendMirrorStart() 会升级为完整重建连接。
-        private func startRehandshake() {
-            guard active, mirrorReady, let socket = mirrorSocket else { return }
-            lastRehandshake = ProcessInfo.processInfo.systemUptime
-            dashGapBreaches = 0
-            rehandshakeCount += 1
-            stopStartTimer()
-            configured = false
-            startAttempts = 0
-            lastSizeReport = 0
-            encoder?.invalidate()
-            encoder = nil
-            decoder?.invalidate()
-            decoder = nil
-            fittedPool = nil
-            fittedDimensions = nil
-            latest = nil
-            waitingForIDR = true
-            lastKeyframe = -.infinity
-            firstFrame = true
-            let stop = EylinkPacket.packet(function: EylinkPacket.mirrorStopFunction)
-            writeQueue.async { [weak self] in
-                guard let self, self.active, self.mirrorSocket === socket else { return }
-                do { try socket.write(stop) }
-                catch { self.onLog("EYLink 重新握手 MIRROR_STOP 发送失败：\(self.describeSocketError(error))") }
-            }
-            beginStartTimer()
         }
 
         private func beginStartTimer() {
@@ -622,8 +579,6 @@ final class EylinkOutput {
             if startAttempts > 15 {
                 stopStartTimer()
                 report("仪表未响应投屏请求（已重发 15 次 MIRROR_START），请确认仪表在投屏导航页面")
-                // 重新握手也拿不到 OK：升级为完整重建连接（换 socket、重新 TCP 握手）。
-                reconnectStream(reason: "重新握手超时（15 次 MIRROR_START 无 OK）")
                 return
             }
             if startAttempts == 1 {
@@ -974,14 +929,8 @@ final class EylinkOutput {
                     (skipCount, sentFrames, Double(sentBytes) / 1_048_576, sendErrors)
                 }
                 var heartbeat = "，仪表心跳 \(dashHeartbeatCount) 次"
-                if maxDashGap > 0 {
-                    heartbeat += String(format: "，最大间隔 %.1f 秒", maxDashGap)
-                }
                 if mirrorReady, lastDashHeartbeat > 0 {
                     heartbeat += String(format: "（最近 %.1f 秒前）", now - lastDashHeartbeat)
-                }
-                if rehandshakeCount > 0 {
-                    heartbeat += "，重新握手 \(rehandshakeCount) 次"
                 }
                 onLog("EYLink 运行统计：内存 \(footprint) MB，解码 \(decodeCount) 帧，编码 \(encodeCount) 帧，"
                       + String(format: "发送 %d 帧/%.1f MB，写失败 %d，丢弃 %d 帧", sent, megabytes, writeErrors, skipped)
