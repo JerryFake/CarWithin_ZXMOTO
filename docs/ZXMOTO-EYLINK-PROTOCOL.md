@@ -192,3 +192,19 @@ v7 在 v5/v6 诊断之上补充：
 - CarPlay 会话结束：<message>：sameDevice.onFinished 记录系统/接收端给出的结束原因；若结束时 App 在后台且「锁屏与后台继续运行」开启，回到前台会自动重启 CarPlay；
 - 启动阶段：iewDidLoad 完成、iewDidAppear 开始/完成、自动检查更新开始/结束，用于定位启动崩溃发生在哪个阶段（v6 在 iOS 27.0.1 上有两次启动崩溃：NSInvalidArgumentException -[__NSArrayM insertObject:atIndex:]: object cannot be nil，全 UIKit 帧）；
 - 崩溃记录：未捕获异常记录**全部**调用栈帧 + 崩溃前 16 KB 日志（CRASH 最近日志），信号崩溃仍走 async-signal-safe 的 open/write/close。
+
+## 附：2026-11-29 v8 内存修复（820R 实车）
+
+V7 日志显示：投屏过程中 `phys_footprint` 从 251 MB 线性涨到 6519 MB（约 70–100 MB/s，90 秒内），
+随后 App 被 iOS jetsam 终止（日志中没有 `CRASH` 行，重启后直接出现 `App 启动` + `上次运行最后一行`）。
+由此确认「后台无法保留」的根因不是保活失效，而是内存暴涨被杀。
+
+v8 改动：
+
+- `fittedImage` 正常路径改为 `vImageScale_ARGB8888` + `CVPixelBufferPool` 复用目标缓冲（32BGRA + IOSurface，
+  minimumBufferCount 3），不再每帧 `CVPixelBufferCreate` + 软件 `CIContext.render`；仅当 CarPlay 画布与 `OK`
+  窗口宽高比差 >1% 时才回退 CoreImage 兜底（保持黑边、不变形）；
+- 每 5 秒日志 `EYLink 运行统计：内存 N MB，解码 N 帧，编码 N 帧，丢弃 N 帧，编解码器重建 N 次`；
+- 每 2 秒自检内存：>1200 MB 且距上次重建 >10 秒时重建解码器/编码器/缓冲池并请求关键帧
+  （日志 `EYLink 内存偏高…`、`EYLink 内存重建后：…`）。
+

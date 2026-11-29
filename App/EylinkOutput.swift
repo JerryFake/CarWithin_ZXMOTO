@@ -1,3 +1,4 @@
+import Accelerate
 import CoreImage
 import Darwin
 import Foundation
@@ -201,9 +202,23 @@ final class EylinkOutput {
         private var parameters = VideoParameterSets(codec: .h264)
         private var waitingForIDR = true
         private var latest: CVPixelBuffer?
-        private lazy var compositor = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
+        /// 仅用于宽高比不一致的兜底路径（正常 1600×736 → 800×368 走 vImage，不经过 CoreImage）。
+        private lazy var compositor = CIContext(options: [.cacheIntermediates: false])
         private var lastKeyframe = -Double.infinity
         private var lastCodecFailure = -Double.infinity
+        /// 缩放入口复用的像素缓冲池：避免每帧 CVPixelBufferCreate 造成的内存增长。
+        private var fittedPool: CVPixelBufferPool?
+        private var fittedDimensions: (width: Int, height: Int)?
+        /// 运行统计（每 5 秒写日志，便于实车判断内存是否稳定）。
+        private var decodeCount = 0
+        private var encodeCount = 0
+        private var skipCount = 0
+        private var decoderRebuilds = 0
+        private var encoderRebuilds = 0
+        private var pipelineRebuilds = 0
+        private var lastStatsLog: TimeInterval = 0
+        private var lastMemoryCheck: TimeInterval = 0
+        private var lastPipelineRebuild: TimeInterval = -Double.infinity
 
         init(queue: DispatchQueue, localAddress: String?, targetAddress: String, profile: EylinkProfile,
              onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
@@ -578,7 +593,9 @@ final class EylinkOutput {
                 nextFrame = ProcessInfo.processInfo.systemUptime + 1.0 / Double(max(1, fps))
                 guard active else { break }
                 let result = queue.sync { () -> H264EncodedFrame? in
-                    guard active, let image = latest else { return nil }
+                    guard active else { return nil }
+                    maintainPipeline()
+                    guard let image = latest else { return nil }
                     return encode(image, at: ProcessInfo.processInfo.systemUptime, forceKeyframe: firstFrame)
                 }
                 if let result {
@@ -652,9 +669,10 @@ final class EylinkOutput {
                 if queued >= 6 {
                     let request = !skipping
                     skipping = true
+                    skipCount += 1
                     return (false, request)
                 }
-                guard !skipping || keyframe else { return (false, false) }
+                guard !skipping || keyframe else { skipCount += 1; return (false, false) }
                 skipping = false
                 queued += 1
                 return (true, false)
@@ -705,12 +723,16 @@ final class EylinkOutput {
                     return (decoded, decodeError)
                 }
                 if let error { throw error }
-                if let image { latest = image }
+                if let image {
+                    latest = image
+                    decodeCount += 1
+                }
             } catch {
                 decoder?.invalidate()
                 decoder = nil
                 lock.withLock { decoded = nil; decodeError = nil }
                 waitingForIDR = true
+                decoderRebuilds += 1
                 logCodecFailure("解码", error)
                 requestKeyframe()
             }
@@ -737,6 +759,7 @@ final class EylinkOutput {
                     return encoded
                 }
                 let frame = try result?.get()
+                if frame != nil { encodeCount += 1 }
                 if frame?.isKeyframe == true { lastKeyframe = now }
                 return frame
             } catch H264EncoderError.frameDropped {
@@ -746,14 +769,88 @@ final class EylinkOutput {
                 encoder = nil
                 lastKeyframe = -.infinity
                 lock.withLock { encoded = nil }
+                encoderRebuilds += 1
                 logCodecFailure("编码", error)
                 return nil
             }
         }
 
+        /// 把 CarPlay 解码帧缩放成仪表协商尺寸。
+        ///
+        /// 正常路径：CarPlay 画布 1600×736 与仪表窗口 800×368 宽高比完全一致，
+        /// 直接用 Accelerate（vImage）做 0.5 倍缩放，目标 buffer 从 CVPixelBufferPool 复用。
+        /// 旧实现每帧 `CVPixelBufferCreate` + 软件 `CIContext.render`，在实车上观察到内存
+        /// 以约 70–100 MB/s 增长（iOS 27，被 jetsam 杀掉），因此改为池化 + vImage。
         private func fittedImage(_ image: CVPixelBuffer) throws -> CVPixelBuffer {
             let width = encodeWidth, height = encodeHeight
-            if CVPixelBufferGetWidth(image) == width, CVPixelBufferGetHeight(image) == height { return image }
+            let sourceWidth = CVPixelBufferGetWidth(image)
+            let sourceHeight = CVPixelBufferGetHeight(image)
+            if sourceWidth == width, sourceHeight == height { return image }
+            let sourceAspect = Double(sourceWidth) / Double(max(1, sourceHeight))
+            let targetAspect = Double(width) / Double(max(1, height))
+            if abs(sourceAspect - targetAspect) / targetAspect > 0.01 {
+                // 宽高比不一致（例如 CarPlay 拒绝了 1600×736 而回落到 800×480）：
+                // 仍用 CoreImage 做等比缩放 + 黑边兜底，保证画面不变形。
+                return try fittedImageCompat(image, width: width, height: height)
+            }
+            let pool = try fittedBufferPool(width: width, height: height)
+            var destination: CVPixelBuffer?
+            let poolStatus = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &destination)
+            guard poolStatus == kCVReturnSuccess, let destination else {
+                throw EylinkPipelineError.pixelBufferPool(poolStatus)
+            }
+            guard CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else {
+                throw EylinkPipelineError.lockFailed
+            }
+            defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+            guard CVPixelBufferLockBaseAddress(destination, []) == kCVReturnSuccess else {
+                throw EylinkPipelineError.lockFailed
+            }
+            defer { CVPixelBufferUnlockBaseAddress(destination, []) }
+            guard let sourceBase = CVPixelBufferGetBaseAddress(image),
+                  let destinationBase = CVPixelBufferGetBaseAddress(destination) else {
+                throw EylinkPipelineError.lockFailed
+            }
+            var sourceBuffer = vImage_Buffer(data: sourceBase,
+                                             height: vImagePixelCount(sourceHeight),
+                                             width: vImagePixelCount(sourceWidth),
+                                             rowBytes: CVPixelBufferGetBytesPerRow(image))
+            var destinationBuffer = vImage_Buffer(data: destinationBase,
+                                                  height: vImagePixelCount(height),
+                                                  width: vImagePixelCount(width),
+                                                  rowBytes: CVPixelBufferGetBytesPerRow(destination))
+            let scaleStatus = vImageScale_ARGB8888(&sourceBuffer, &destinationBuffer, nil,
+                                                    vImage_Flags(kvImageHighQualityResampling))
+            guard scaleStatus == kvImageNoError else {
+                throw EylinkPipelineError.scaleFailed(scaleStatus)
+            }
+            return destination
+        }
+
+        private func fittedBufferPool(width: Int, height: Int) throws -> CVPixelBufferPool {
+            if let pool = fittedPool, let dimensions = fittedDimensions,
+               dimensions.width == width, dimensions.height == height {
+                return pool
+            }
+            let attributes: [CFString: Any] = [
+                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey: width,
+                kCVPixelBufferHeightKey: height,
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+                kCVPixelBufferPoolMinimumBufferCountKey: 3,
+            ]
+            var pool: CVPixelBufferPool?
+            let status = CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attributes as CFDictionary, &pool)
+            guard status == kCVReturnSuccess, let pool else {
+                throw EylinkPipelineError.pixelBufferPool(status)
+            }
+            fittedPool = pool
+            fittedDimensions = (width: width, height: height)
+            return pool
+        }
+
+        /// 仅当 CarPlay 画布与仪表窗口宽高比不一致时使用的旧 CoreImage 路径。
+        private func fittedImageCompat(_ image: CVPixelBuffer, width: Int, height: Int) throws -> CVPixelBuffer {
             var buffer: CVPixelBuffer?
             let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
                                              [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &buffer)
@@ -770,6 +867,75 @@ final class EylinkOutput {
             compositor.render(positioned.composited(over: CIImage(color: .black)).cropped(to: bounds),
                               to: buffer, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
             return buffer
+        }
+
+        /// 每 2 秒检查一次：写运行统计（每 5 秒一条）、内存过高时重建编解码管线。
+        ///
+        /// 实车发现 iOS 27 上长时间投屏内存会以 70–100 MB/s 增长（约 6 GB 后被系统杀掉），
+        /// 先怀疑每帧图形缓冲/编解码会话的系统侧缓存；这里的统计和自愈逻辑既用于兜底，
+        /// 也用于收集“重建后内存是否回落”的证据。
+        private func maintainPipeline() {
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - lastMemoryCheck >= 2 else { return }
+            lastMemoryCheck = now
+            let footprint = Self.currentMemoryMB()
+            if now - lastStatsLog >= 5 {
+                lastStatsLog = now
+                let skipped = lock.withLock { skipCount }
+                onLog("EYLink 运行统计：内存 \(footprint) MB，解码 \(decodeCount) 帧，编码 \(encodeCount) 帧，"
+                      + "丢弃 \(skipped) 帧，编解码器重建 \(decoderRebuilds + encoderRebuilds + pipelineRebuilds) 次")
+            }
+            if footprint > 1200, now - lastPipelineRebuild > 10 {
+                lastPipelineRebuild = now
+                onLog("EYLink 内存偏高（\(footprint) MB），已重建编解码管线")
+                rebuildPipeline()
+                onLog("EYLink 内存重建后：\(Self.currentMemoryMB()) MB")
+            }
+        }
+
+        private func rebuildPipeline() {
+            decoder?.invalidate()
+            decoder = nil
+            encoder?.invalidate()
+            encoder = nil
+            fittedPool = nil
+            fittedDimensions = nil
+            latest = nil
+            waitingForIDR = true
+            lastKeyframe = -.infinity
+            firstFrame = true
+            lock.withLock { decoded = nil; encoded = nil; decodeError = nil }
+            pipelineRebuilds += 1
+            requestKeyframe()
+        }
+
+        private static func currentMemoryMB() -> Int {
+            var info = task_vm_info_data_t()
+            var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+            let result = withUnsafeMutablePointer(to: &info) { pointer -> kern_return_t in
+                pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound -> kern_return_t in
+                    task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), rebound, &count)
+                }
+            }
+            guard result == KERN_SUCCESS else { return 0 }
+            return Int(info.phys_footprint / 1_048_576)
+        }
+
+        private enum EylinkPipelineError: LocalizedError {
+            case pixelBufferPool(OSStatus)
+            case scaleFailed(Int)
+            case lockFailed
+
+            var errorDescription: String? {
+                switch self {
+                case .pixelBufferPool(let status):
+                    return "无法从缓冲池分配缩放画面（\(status)）"
+                case .scaleFailed(let status):
+                    return "vImage 缩放失败（\(status)）"
+                case .lockFailed:
+                    return "无法锁定像素缓冲"
+                }
+            }
         }
 
         private func logCodecFailure(_ stage: String, _ error: Error) {
