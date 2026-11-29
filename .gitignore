@@ -62,3 +62,5 @@ jsscan*.py
 listlibs.py
 scan.py
 searchapk.py
+TDSCarKit.xcodeproj/project.xcworkspace/
+/dist/

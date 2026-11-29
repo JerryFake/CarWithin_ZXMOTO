@@ -11,6 +11,16 @@ xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
   -derivedDataPath build/source
 ```
 
+也可以直接用脚本一次完成（生成工程 → 构建 → 打包待签 IPA）：
+
+```sh
+./Tools/build_ipa.sh                                   # 产物：dist/CarWithin-ZXMOTO-820R-<版本>-<构建号>-unsigned.ipa
+./Tools/build_ipa.sh --identity <身份目录>              # 另出带身份文件的版本
+```
+
+> 本地构建要求 Xcode 已安装 **iOS 平台运行时**（Xcode ▸ Settings ▸ Components，或 `xcodebuild -downloadPlatform iOS`）。
+> 只有 SDK 而没有运行时，`actool` 会在“No available simulator runtimes”处失败，“Any iOS Device”也会被判为不可用。
+
 用于自己的设备时，在 Xcode 设置自己的开发团队与 Bundle ID 并签名。生成脚本保留本地选择，也可用 `TDS_DEVELOPMENT_TEAM` 与 `TDS_BUNDLE_IDENTIFIER` 配置。源码的开发团队为空，不包含 Apple 签名材料。
 
 源码不包含配件认证身份、私钥或证书。没有身份仍可编译，但实际本机 CarPlay 连接需要有效身份。可把自己的 `certificate.p7b`、`leaf.cer`、`private.x963` 放到 `App/BundledIdentity/` 后重新生成工程，或通过 `Documents/IdentityImport` 导入 Keychain。安装包沿用先前公开 IPA 已有的认证资源；这些资源不包含在源码附件，也不属于代码许可证的授权范围。内置文件可以从安装包提取，不应视为不可导出的秘密。

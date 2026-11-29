@@ -57,6 +57,16 @@ xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
 
 ### 方式 B：macOS 本地
 
+一条命令（生成工程 → 构建 → 打包，产物在 `dist/`）：
+
+```sh
+./Tools/build_ipa.sh                                  # Release：dist/CarWithin-ZXMOTO-820R-<版本>-<构建号>-unsigned.ipa
+./Tools/build_ipa.sh --debug                          # Debug 配置
+./Tools/build_ipa.sh --identity references/identity   # 另出 with-identity 版本（目录内放 certificate.p7b / leaf.cer / private.x963）
+```
+
+等价的手工命令：
+
 ```sh
 python3 Tools/generate_project.py
 xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
