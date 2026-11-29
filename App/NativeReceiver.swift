@@ -101,6 +101,11 @@ final class NativeReceiver {
         }
     }
 
+    /// 手动重置 ZXMOTO EYLink 链路（设置页「重置 EYLink 连接」按钮）。
+    func reconnectEylinkLink() {
+        eylink.reconnectNow()
+    }
+
     func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity, advertise: Bool = true,
                preferredViewer: UUID? = nil) {
         let listening = onListening

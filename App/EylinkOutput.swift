@@ -141,6 +141,11 @@ final class EylinkOutput {
         session?.append(data, keyframe: keyframe)
     }
 
+    /// 手动重置 EYLink 投屏链路（设置页「重置 EYLink 连接」）。
+    func reconnectNow(reason: String = "手动重置 EYLink 链路") {
+        session?.reconnectStream(reason: reason, force: true)
+    }
+
     func stop() {
         guard let previous = session else { return }
         session = nil
@@ -219,6 +224,16 @@ final class EylinkOutput {
         private var lastStatsLog: TimeInterval = 0
         private var lastMemoryCheck: TimeInterval = 0
         private var lastPipelineRebuild: TimeInterval = -Double.infinity
+        /// v9：仪表心跳与视频发送统计，用于定位“仪表画面卡死/心跳变慢”。
+        private var lastDashHeartbeat: TimeInterval = -Double.infinity
+        private var dashHeartbeatCount = 0
+        private var lastGapHintLog: TimeInterval = -Double.infinity
+        private var sentFrames = 0
+        private var sentBytes = 0
+        private var sendErrors = 0
+        private var sendErrorStreak = 0
+        private var lastReconnect: TimeInterval = -Double.infinity
+        private var reconnectCount = 0
 
         init(queue: DispatchQueue, localAddress: String?, targetAddress: String, profile: EylinkProfile,
              onState: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
@@ -518,6 +533,16 @@ final class EylinkOutput {
                   let data = text.data(using: .utf8),
                   let object = try? JSONSerialization.jsonObject(with: data),
                   let json = object as? [String: Any] else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if lastDashHeartbeat > 0 {
+                let gap = now - lastDashHeartbeat
+                if gap > 6, now - lastGapHintLog > 10 {
+                    lastGapHintLog = now
+                    onLog(String(format: "EYLink 仪表心跳间隔异常：%.1f 秒（正常约 2 秒），仪表侧可能卡顿", gap))
+                }
+            }
+            lastDashHeartbeat = now
+            dashHeartbeatCount += 1
             if !loggedRawHeartbeat {
                 loggedRawHeartbeat = true
                 let preview = text.count > 300 ? String(text.prefix(300)) : text
@@ -652,12 +677,29 @@ final class EylinkOutput {
                 }
             }
             let packet = EylinkPacket.video(frame.data, timestamp: timestamp)
+            let packetBytes = packet.count
             writeQueue.async { [weak self] in
                 guard let self else { return }
                 defer { self.lock.withLock { self.inFlight -= 1 } }
                 guard self.active, self.mirrorSocket === socket else { return }
-                do { try socket.write(packet) }
-                catch { self.onLog("EYLink 视频发送失败：\(self.describeSocketError(error))") }
+                do {
+                    try socket.write(packet)
+                    self.lock.withLock {
+                        self.sentFrames += 1
+                        self.sentBytes += packetBytes
+                        self.sendErrorStreak = 0
+                    }
+                } catch {
+                    let streak = self.lock.withLock { () -> Int in
+                        self.sendErrors += 1
+                        self.sendErrorStreak += 1
+                        return self.sendErrorStreak
+                    }
+                    self.onLog("EYLink 视频发送失败：\(self.describeSocketError(error))")
+                    if streak >= 3 {
+                        self.queue.async { [self] in reconnectStream(reason: "连续 \(streak) 次视频写入失败") }
+                    }
+                }
             }
         }
 
@@ -881,9 +923,22 @@ final class EylinkOutput {
             let footprint = Self.currentMemoryMB()
             if now - lastStatsLog >= 5 {
                 lastStatsLog = now
-                let skipped = lock.withLock { skipCount }
+                let (skipped, sent, megabytes, writeErrors) = lock.withLock {
+                    (skipCount, sentFrames, Double(sentBytes) / 1_048_576, sendErrors)
+                }
+                var heartbeat = "，仪表心跳 \(dashHeartbeatCount) 次"
+                if mirrorReady, lastDashHeartbeat > 0 {
+                    heartbeat += String(format: "（最近 %.1f 秒前）", now - lastDashHeartbeat)
+                }
                 onLog("EYLink 运行统计：内存 \(footprint) MB，解码 \(decodeCount) 帧，编码 \(encodeCount) 帧，"
-                      + "丢弃 \(skipped) 帧，编解码器重建 \(decoderRebuilds + encoderRebuilds + pipelineRebuilds) 次")
+                      + String(format: "发送 %d 帧/%.1f MB，写失败 %d，丢弃 %d 帧", sent, megabytes, writeErrors, skipped)
+                      + heartbeat + "，编解码器重建 \(decoderRebuilds + encoderRebuilds + pipelineRebuilds) 次")
+            }
+            if mirrorReady, configured, lastDashHeartbeat > 0,
+               now - lastDashHeartbeat > 60, now - lastReconnect > 30 {
+                onLog("EYLink 仪表心跳已停止 \(Int(now - lastDashHeartbeat)) 秒，重建镜像连接…")
+                reconnectStream(reason: "仪表心跳超时")
+                return
             }
             if footprint > 1200, now - lastPipelineRebuild > 10 {
                 lastPipelineRebuild = now
@@ -907,6 +962,48 @@ final class EylinkOutput {
             lock.withLock { decoded = nil; encoded = nil; decodeError = nil }
             pipelineRebuilds += 1
             requestKeyframe()
+        }
+
+        /// 重建 EYLink 镜像/控制连接：先补发 MIRROR_STOP，再关闭两条 socket，
+        /// 由现有的 runMirror()/runControl() 循环自动重连并重新握手（v9）。
+        func reconnectStream(reason: String, force: Bool = false) {
+            let now = ProcessInfo.processInfo.systemUptime
+            guard active else { return }
+            if !force, now - lastReconnect < 10 {
+                onLog("EYLink 重建请求过于频繁，已忽略（\(reason)）")
+                return
+            }
+            lastReconnect = now
+            reconnectCount += 1
+            onLog("EYLink 重建镜像连接（\(reason)）")
+            stopStartTimer()
+            mirrorReady = false
+            configured = false
+            startAttempts = 0
+            lastSizeReport = 0
+            lastDashHeartbeat = 0
+            dashHeartbeatCount = 0
+            let mirror = mirrorSocket
+            mirrorSocket = nil
+            controlSocket?.close()
+            controlSocket = nil
+            if let mirror {
+                writeQueue.async {
+                    try? mirror.write(EylinkPacket.packet(function: EylinkPacket.mirrorStopFunction))
+                    mirror.close()
+                }
+            }
+            encoder?.invalidate()
+            encoder = nil
+            decoder?.invalidate()
+            decoder = nil
+            fittedPool = nil
+            fittedDimensions = nil
+            latest = nil
+            waitingForIDR = true
+            lastKeyframe = -.infinity
+            firstFrame = true
+            lock.withLock { decoded = nil; encoded = nil; decodeError = nil; inFlight = 0 }
         }
 
         private static func currentMemoryMB() -> Int {
