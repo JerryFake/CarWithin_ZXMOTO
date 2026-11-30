@@ -227,13 +227,17 @@ v9 增加：
 - 设置页新增「重置 EYLink 连接」按钮，手动触发同一条重建流程，无需重启 App。
 
 
-## 附：2026-11-30 v10 车把媒体键桥接（820R 实车）
+## 附：2026-11-30 车把媒体键实验（已回退）
 
-- 官方 App 与协议层确认 **EYLink 没有仪表→手机输入通道**：`Parser.Func` 只有视频/音频/配网/镜像/宽高/ACK 八项；
-  `LinkFragment.handleJson` 只处理 `funSwitch`、`light`、`phone`、`fastNavi`、`mapControl`、`info`；BLE 只用于下发热点凭证；
-  15 字节 `'TP'` 包官方 App 直接忽略；官方 iOS App 通过 `MPRemoteCommandCenter` + 系统蓝牙接收媒体遥控。
-- 因此车把按键无法操控 CarPlay 界面；v10 实现「媒体键桥接」：注册 `MPRemoteCommandCenter` 的
-  `playCommand` / `pauseCommand` / `togglePlayPauseCommand` / `nextTrackCommand` / `previousTrackCommand`，
-  转发为 CarPlay `HID.media`（`MediaKey .play/.pause/.playPause/.next/.previous`）。
-- 诊断日志：`车把媒体键桥接已启用…`；每次收到命令写 `收到媒体遥控：<播放/暂停/上一曲/下一曲>，转发 CarPlay 多媒体 HID`。
-- 限制：只能控制媒体；CarPlay 界面导航需外接触摸/旋钮 HID 设备，或仪表固件新增输入通道。
+v10 曾尝试把车把/蓝牙媒体键转成 CarPlay 多媒体 HID：仪表蓝牙与 iPhone 配对后，预期车把的
+「播放/暂停、上一曲、下一曲」以 AVRCP 系统媒体遥控到达 iPhone，再注册 `MPRemoteCommandCenter`
+转发给 `CarPlayInfo.HID.media`。
+
+实车结果（2026-11-30）：按车把媒体键时 App 的诊断日志**没有**出现 `收到媒体遥控：…`，
+`MPRemoteCommandCenter` 的回调一次都没有触发。说明：
+
+- 车把媒体键没有以系统媒体遥控（AVRCP）到达 iPhone，可能只在仪表本地 UI 生效；
+- 因此“媒体键 → CarPlay 媒体 HID”这条链路在现有固件上不通，v10 已回退，版本回到 v9（1.0.6 / 20）。
+
+以后若仍要控制 CarPlay 媒体/界面，只能走：外接 BLE 遥控（App 侧做 BLE 按键映射）、
+或让仪表固件把按键事件转发给手机（EYLink 当前 `Parser.Func` 没有任何输入功能号）。

@@ -64,3 +64,4 @@ scan.py
 searchapk.py
 TDSCarKit.xcodeproj/project.xcworkspace/
 /dist/
+.tmp/
