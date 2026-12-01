@@ -164,6 +164,8 @@ Join the dashboard Wi-Fi on the iPhone, select the corresponding CFMOTO output, 
 
 ### ZXMOTO 500RR / 820R dashboard (experimental)
 
+> Since 1.0.7 the upstream preset modes `张雪 500RR（25）/（26）` (a separate `ZxMotoOutput` implementation) coexist with the `张雪 500RR` / `张雪 820R` modes described here (EYLink implementation). Both are selectable under Current output and do not interfere; this section documents the latter, which is the one verified on a real 820R.
+
 The 500RR and 820R projection-navigation uses EYLink / EryaNet, not CarLife or CFMOTO PXC. Join the
 dashboard's hotspot (common SSIDs: `iteAP`, `iteAP-xxxx` or `ZXMOTO-…`), choose
 `ZXMOTO → 张雪 500RR / 张雪 820R` under Current output, leave the dashboard IP empty (it is derived
