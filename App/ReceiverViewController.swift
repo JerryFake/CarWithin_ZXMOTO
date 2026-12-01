@@ -233,14 +233,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let eylinkCardStatus = UILabel()
     private let eylinkStatus = StatusLabel()
     private let eylinkAddressField = UITextField()
-    /// 张雪 500RR / 820R 都走 EYLink。仪表 OK 实测镜像窗口 800×368；CarPlay 画布按同比例
-    /// 2 倍声明 1600×736，再由 EYLink 输出精确缩小 0.5。
+    /// 本分支的 EYLink 输出只保留 820R（500RR 改用上游 ZxMoto 预设）。仪表 OK 实测镜像窗口
+    /// 800×368；CarPlay 画布按同比例 2 倍声明 1600×736，再由 EYLink 输出精确缩小 0.5。
     private var eylinkProfile: EylinkProfile? {
-        switch outputMode {
-        case .zxmoto500rr: return .zxmoto500rr
-        case .zxmoto820r: return .zxmoto820r
-        default: return nil
-        }
+        outputMode == .zxmoto820r ? .zxmoto820r : nil
     }
     private func updateEylinkStatus(_ message: String) {
         eylinkStatus.text = message
@@ -337,9 +333,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let headUnitOutput = ChoiceMenu(items: HeadUnitOutput.menuOrder.map(\.title))
     private enum HeadUnitOutput: Int {
         // Persisted in headUnitOutputV2. Append new modes after existing values.
+        // zxmoto500rr 只为兼容 v9 已保存的 rawValue 保留，不再出现在菜单里，加载时会迁移到 .zxmoto26。
         case browser, carLife, airPlay, tailing, ninebot, zeeho, ninebotSeven, ninebot43, zeehoSEPlus, zeehoAE2, cfmoto5, cfmoto62, cfmoto700MT, cfmoto800MT, cfmoto675SRR, benelliTRK, vogeDS800X, zontes368E, zontes368G, zontes703RR, qjSRT550, kove625X, moriniXCape1200, kove450Rally, kove800X, shouqu, zeehoAE4i, koveInstrument, zxmoto500rr, zxmoto820r, zxmoto25, zxmoto26, ns150la, sundiroNS125LA
         // Display order is independent of the persisted raw values above.
-        static let menuOrder: [Self] = [.browser, .carLife, .airPlay, .ninebot43, .ninebot, .ninebotSeven, .tailing, .zeeho, .zeehoSEPlus, .zeehoAE2, .zeehoAE4i, .cfmoto5, .cfmoto62, .cfmoto700MT, .cfmoto800MT, .cfmoto675SRR, .shouqu, .benelliTRK, .vogeDS800X, .zontes368E, .zontes368G, .zontes703RR, .qjSRT550, .kove625X, .koveInstrument, .moriniXCape1200, .kove450Rally, .kove800X, .zxmoto500rr, .zxmoto820r, .zxmoto25, .zxmoto26, .ns150la, .sundiroNS125LA]
+        static let menuOrder: [Self] = [.browser, .carLife, .airPlay, .ninebot43, .ninebot, .ninebotSeven, .tailing, .zeeho, .zeehoSEPlus, .zeehoAE2, .zeehoAE4i, .cfmoto5, .cfmoto62, .cfmoto700MT, .cfmoto800MT, .cfmoto675SRR, .shouqu, .benelliTRK, .vogeDS800X, .zontes368E, .zontes368G, .zontes703RR, .qjSRT550, .kove625X, .koveInstrument, .moriniXCape1200, .kove450Rally, .kove800X, .zxmoto820r, .zxmoto25, .zxmoto26, .ns150la, .sundiroNS125LA]
         var menuIndex: Int { Self.menuOrder.firstIndex(of: self)! }
         var isZXMoto: Bool { self == .zxmoto25 || self == .zxmoto26 }
         var zxmotoPresetAddress: String? {
@@ -366,7 +363,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             case .zeehoAE2: return CWL("极核 AE2 Pro 5 寸")
             case .cfmoto5: return CWL("春风 5 寸")
             case .cfmoto62: return CWL("春风 6.2 寸")
-            case .zxmoto500rr: return CWL("张雪 500RR")
+            case .zxmoto500rr: return CWL("张雪 500RR（旧 EYLink，已停用）")
             case .zxmoto820r: return CWL("张雪 820R")
             default: return motorcycleProfile?.menuTitle ?? ""
             }
@@ -411,7 +408,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             }
         }
         var cfmoto: Bool { self == .cfmoto5 || self == .cfmoto62 }
-        var eylink: Bool { self == .zxmoto500rr || self == .zxmoto820r }
+        var eylink: Bool { self == .zxmoto820r }
         var usesInstrumentWiFi: Bool { motorcycleProfile != nil || cfmoto || eylink || self == .tailing || isZXMoto || zeehoProfile != nil || ninebotMode != nil }
     }
     private var airPlayStreamID: UUID?
@@ -2522,12 +2519,11 @@ extension ReceiverViewController {
             (CWL("春风"), [.cfmoto5, .cfmoto62, .cfmoto700MT, .cfmoto800MT, .cfmoto675SRR]),
             (CWL("首驱"), [.shouqu]),
             (CWL("本田"), [.ns150la, .sundiroNS125LA]),
-            (CWL("张雪"), [.zxmoto25, .zxmoto26]),
+            (CWL("张雪"), [.zxmoto820r, .zxmoto25, .zxmoto26]),
             (CWL("贝纳利"), [.benelliTRK]), (CWL("无极"), [.vogeDS800X]),
             (CWL("升仕"), [.zontes368E, .zontes368G, .zontes703RR]),
             (CWL("钱江"), [.qjSRT550]), (CWL("凯越"), [.kove625X, .koveInstrument, .kove450Rally, .kove800X]),
-            (CWL("摩托莫里尼"), [.moriniXCape1200]),
-            (CWL("ZXMOTO"), [.zxmoto500rr, .zxmoto820r])
+            (CWL("摩托莫里尼"), [.moriniXCape1200])
         ]
         headUnitOutput.groups = brands.map { ChoiceMenu.Group(title: $0.0, indices: $0.1.map(\.menuIndex)) }
 
@@ -2586,7 +2582,13 @@ extension ReceiverViewController {
         let previousOutput = defaults.object(forKey: "headUnitOutput") as? Int
         let legacyOutput: HeadUnitOutput = defaults.bool(forKey: "carLifeEnabled") ? .carLife : .browser
         let migratedOutput = previousOutput.map { $0 == 1 ? HeadUnitOutput.carLife : .browser } ?? legacyOutput
-        headUnitOutput.selectedSegmentIndex = (savedOutput.flatMap(HeadUnitOutput.init(rawValue:)) ?? migratedOutput).menuIndex
+        // v11 起 EYLink 只保留 820R：把 v9 保存的 500RR 选择迁移到上游「张雪 500RR（26）」预设。
+        var restoredOutput = savedOutput.flatMap(HeadUnitOutput.init(rawValue:)) ?? migratedOutput
+        if restoredOutput == .zxmoto500rr {
+            restoredOutput = .zxmoto26
+            defaults.set(restoredOutput.rawValue, forKey: "headUnitOutputV2")
+        }
+        headUnitOutput.selectedSegmentIndex = restoredOutput.menuIndex
         headUnitOutput.addTarget(self, action: #selector(headUnitOutputChanged), for: .valueChanged)
         for (field, key) in [(zeehoAddressField, "zeehoAddress"), (zeehoSEPlusAddressField, "zeehoSEPlusAddress")] {
             field.text = defaults.string(forKey: key) ?? "192.168.0.1"
@@ -3654,8 +3656,8 @@ extension ReceiverViewController {
                 }
                 rows.append(.note(zeehoStatus))
                 return [SettingsSection(name, footer: CWL("先在 CarWithin 点“启动本机 CarPlay”。若仪表没出画，保持 CarWithin 运行，再去极核 APP 打开仪表投屏导航。仪表出画后立刻切回或划掉极核 APP。声音由 iPhone 或蓝牙输出。"), rows)]
-            case .zxmoto500rr, .zxmoto820r:
-                return [SettingsSection(headUnitOutput.selectedTitle, footer: "iPhone 加入 ZXMOTO 仪表 Wi-Fi（热点名一般是 iteAP 或 ZXMOTO-…），在仪表打开投屏导航后启动 CarPlay。500RR 与 820R 都走同一套 EYLink 协议：镜像走 TCP 11111（BSD socket 直连，失败会打印 errno），控制 TCP 11113；网关默认取手机 IP 网段的 .1（常见 192.168.21.1 或 192.168.43.1）。仪表 OK 实测镜像窗口 800×368 @ 30 FPS；CarPlay 画布按 1600×736 声明后精确缩小 0.5，画面铺满无黑边。BLE 扫码握手暂未实现，若手动连接无画面请提交日志。锁屏续投需在 iOS 打开「CarPlay 锁定时允许」和「自动开启画中画」，并保持下方后台开关开启。", [
+            case .zxmoto820r:
+                return [SettingsSection(headUnitOutput.selectedTitle, footer: "iPhone 加入 ZXMOTO 仪表 Wi-Fi（热点名一般是 iteAP 或 ZXMOTO-…），在仪表打开投屏导航后启动 CarPlay。820R 走 EYLink 协议：镜像走 TCP 11111（BSD socket 直连，失败会打印 errno），控制 TCP 11113；网关默认取手机 IP 网段的 .1（常见 192.168.21.1 或 192.168.43.1）。仪表 OK 实测镜像窗口 800×368 @ 30 FPS；CarPlay 画布按 1600×736 声明后精确缩小 0.5，画面铺满无黑边。500RR 请改用「张雪 500RR（25）/（26）」预设（上游 ZxMoto 实现）。BLE 扫码握手暂未实现，若手动连接无画面请提交日志。锁屏续投需在 iOS 打开「CarPlay 锁定时允许」和「自动开启画中画」，并保持下方后台开关开启。", [
                     .field(CWL("仪表 IP 地址"), eylinkAddressField, placeholder: "192.168.43.1"),
                     .action(CWL("重置 EYLink 连接"), icon: ("arrow.clockwise", .systemOrange)) { [unowned self] in
                         self.receiver.reconnectEylinkLink()
@@ -3663,6 +3665,9 @@ extension ReceiverViewController {
                     },
                     .note(eylinkStatus)
                 ])]
+            case .zxmoto500rr:
+                // v11 起本分支 EYLink 只保留 820R；500RR 改用上游 ZxMoto 预设。
+                return [SettingsSection(headUnitOutput.selectedTitle, footer: "本输出已停用：本分支的 EYLink 实现只保留 820R。500RR 请改用「张雪 500RR（25）」或「张雪 500RR（26）」预设（上游 ZxMoto 实现）。", [])]
             case .cfmoto5, .cfmoto62:
                 return [SettingsSection(headUnitOutput.selectedTitle, footer: "iPhone 加入春风仪表 Wi-Fi 并开启仪表投屏，TCP 10920/10921/10922，探测 10930。留空 IP 时尝试同网段 .1，失败请填写实际仪表 IP。", [
                     .field(CWL("仪表 IP 地址"), cfmotoAddressField, placeholder: "留空尝试 .1"),

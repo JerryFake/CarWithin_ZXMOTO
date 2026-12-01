@@ -162,13 +162,13 @@ Video and recovery after locking the iPhone have been confirmed on one instrumen
 
 Join the dashboard Wi-Fi on the iPhone, select the corresponding CFMOTO output, enable dashboard projection and start CarPlay. Set the dashboard address in Output settings. Leaving it blank tries `.1` on the local subnet; this is a guess, not a discovered DHCP gateway. Enter the real address if it fails. A separate PXC session uses TCP 10920/10921/10922 and probe port 10930, with negotiated, aligned video dimensions. Audio and controls remain on the iPhone or its Bluetooth device. The maintainer has no CFMOTO dashboard, so connection, video and background behavior need hardware testing.
 
-### ZXMOTO 500RR / 820R dashboard (experimental)
+### ZXMOTO 820R dashboard (experimental, EYLink)
 
-> Since 1.0.7 the upstream preset modes `张雪 500RR（25）/（26）` (a separate `ZxMotoOutput` implementation) coexist with the `张雪 500RR` / `张雪 820R` modes described here (EYLink implementation). Both are selectable under Current output and do not interfere; this section documents the latter, which is the one verified on a real 820R.
+> The 2025/2026 ZXMOTO 500RR uses the upstream presets `张雪 500RR（25）/（26）` (`ZxMotoOutput`, 800×400); the EYLink output documented here is **820R only**.
 
-The 500RR and 820R projection-navigation uses EYLink / EryaNet, not CarLife or CFMOTO PXC. Join the
+The 820R projection-navigation uses EYLink / EryaNet, not CarLife or CFMOTO PXC. Join the
 dashboard's hotspot (common SSIDs: `iteAP`, `iteAP-xxxx` or `ZXMOTO-…`), choose
-`ZXMOTO → 张雪 500RR / 张雪 820R` under Current output, leave the dashboard IP empty (it is derived
+`张雪 → 张雪 820R` under Current output, leave the dashboard IP empty (it is derived
 as the `.1` gateway of the phone's subnet; known subnets 192.168.21.x / 192.168.43.x / 192.168.1.x),
 open projection navigation on the dashboard, then start CarPlay. The mirror channel is TCP 11111 (the official Android path when no Bluetooth is used); the network layer
 uses BSD sockets, so a failed connect logs its errno. The control channel is TCP 11113.
