@@ -23,11 +23,14 @@ internal enum class InstrumentModel(val title: String, val profile: StreamProfil
     SHOUQU_62("首驱 6.2 寸（实验）", StreamProfile.shouquSq(1024,512)),
     KOVE_625X("凯越 625X（实验）", StreamProfile.kove625x()),
     KOVE_450RR_MAN_ISLAND_2("凯越 450RR 曼岛Ⅱ H.264（实验）", StreamProfile.kove450RR()),
+    EYLINK_820R("张雪 820R", StreamProfile.eylink820r()),
     MORINI_XCAPE_1200("摩托莫里尼 X-Cape 1200（实验）", StreamProfile.moriniXCape1200());
 
     val isInstrument get() = profile != null
     val isShouqu get() = this == SHOUQU_43 || this == SHOUQU_FIVE || this == SHOUQU_62
-    val supportsAp get() = apGateway != null || isShouqu
+    val supportsAp get() = apGateway != null || isShouqu || apAnyGateway
+    /** EYLink 的仪表地址就是手机 Wi-Fi 的默认网关，不固定网段。 */
+    val apAnyGateway get() = profile?.transport() == StreamProfile.Transport.EYLINK_TCP
     val apGateway get() = when (profile?.transport()) {
         StreamProfile.Transport.YUNMO_TCP -> "192.168.4.1"
         StreamProfile.Transport.KOVE_450RR_TCP -> "192.168.13.1"
@@ -43,6 +46,9 @@ internal enum class InstrumentModel(val title: String, val profile: StreamProfil
         ZEEHO, ZEEHO_AE5I, ZEEHO_AE4I, ZEEHO_SEPLUS, ZEEHO_AE2 -> DeviceCatalog.zeehoCandidate(name)
         SHOUQU_43, SHOUQU_FIVE, SHOUQU_62 -> name?.startsWith("DIRECT-WJMT_", ignoreCase = true) == true ||
             name?.startsWith("WJMT_", ignoreCase = true) == true
+        EYLINK_820R -> name?.startsWith("iteAP", ignoreCase = true) == true ||
+            name?.startsWith("ZXMOTO-", ignoreCase = true) == true ||
+            name?.startsWith("ZXMOTO_", ignoreCase = true) == true
         KOVE_625X, KOVE_450RR_MAN_ISLAND_2, MORINI_XCAPE_1200 -> !name.isNullOrBlank()
         BROWSER -> false
         else -> DeviceCatalog.ninebotCandidate(name)

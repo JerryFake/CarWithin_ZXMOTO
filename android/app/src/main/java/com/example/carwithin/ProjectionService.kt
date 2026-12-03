@@ -213,7 +213,7 @@ class ProjectionService : Service() {
                 val ip = candidate.gateway as? Inet4Address
                 ip?.takeIf { candidate.isDefaultRoute && (address == null || ip.hostAddress == address) }
             } ?: return@mapNotNull null
-            if (model.isShouqu) {
+            if (model.isShouqu || model.apAnyGateway) {
                 val wifi = applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
                 val ssid = runCatching { wifi.connectionInfo.ssid }.getOrNull()?.removeSurrounding("\"")
                 if (!model.matches(ssid)) return@mapNotNull null
@@ -223,8 +223,11 @@ class ProjectionService : Service() {
         }
         val target = candidates.singleOrNull()
         if (target == null) {
-            val hint = if (address == null) "请先加入 DIRECT-WJMT_ 仪表 Wi-Fi，并允许系统读取 Wi-Fi 名称"
-                else "请先在系统 Wi-Fi 中加入对应仪表热点（网关 $address）"
+            val hint = when {
+                model.apAnyGateway -> "请先在系统 Wi-Fi 中加入 iteAP 或 ZXMOTO- 仪表热点，并允许系统读取 Wi-Fi 名称"
+                address == null -> "请先加入 DIRECT-WJMT_ 仪表 Wi-Fi，并允许系统读取 Wi-Fi 名称"
+                else -> "请先在系统 Wi-Fi 中加入对应仪表热点（网关 $address）"
+            }
             mutableState.update { it.copy(connection = hint) }
             return
         }

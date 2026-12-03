@@ -44,6 +44,7 @@ public final class MirrorSession {
     private volatile YunmoConnection yunmo;
     private volatile Kove450RRConnection kove450RR;
     private volatile ShouquConnection shouqu;
+    private volatile EylinkConnection eylink;
 
     public MirrorSession(android.content.Context context,P2pController.Route route,File capture,boolean repeatKey,StreamProfile profile,FrameSource source,Listener listener) {
         this.context=context.getApplicationContext();this.route=route;this.capture=capture;this.repeatKey=repeatKey;this.profile=profile;this.listener=listener;
@@ -58,6 +59,8 @@ public final class MirrorSession {
         if(shouquSession!=null)shouquSession.close();
         Kove450RRConnection koveSession = kove450RR;
         if (koveSession != null) koveSession.close();
+        EylinkConnection eylinkSession = eylink;
+        if (eylinkSession != null) eylinkSession.close();
         YunmoConnection yunmoSession = yunmo;
         if (yunmoSession != null) yunmoSession.close();
         TailingConnection connection=tailing;
@@ -81,6 +84,15 @@ public final class MirrorSession {
         if (profile.transport()==StreamProfile.Transport.YUNMO_TCP && route!=null) { runYunmo(); return; }
         if(profile.transport()==StreamProfile.Transport.TAILING_TCP && route!=null){runTailing();return;}
         if(profile.transport()==StreamProfile.Transport.SHOUQU_JPEG_TCP && route!=null){runShouqu();return;}
+        if(profile.transport()==StreamProfile.Transport.EYLINK_TCP) {
+            if(route==null) {
+                listener.log("张雪 820R EYLink 需要先在「输出设置」里连接仪表 Wi-Fi 热点");
+                listener.finished("未连接仪表热点");
+                return;
+            }
+            runEylink();
+            return;
+        }
         if(profile.codec()==StreamProfile.Codec.JPEG){runJpeg();return;}
         boolean zeeho=profile.isZeeho() && route!=null;
         TailingConnection pxc=zeeho?new TailingConnection(context,route,profile,listener):null;
@@ -333,6 +345,192 @@ public final class MirrorSession {
             listener.finished();
         }
     }
+
+    /** 张雪 820R：EYLink（EryaNet）镜像。仪表协商出真实编码尺寸后再建编码器。 */
+    private void runEylink() {
+        EylinkConnection link = new EylinkConnection(route, listener,
+            context.getResources().getDisplayMetrics().widthPixels,
+            context.getResources().getDisplayMetrics().heightPixels);
+        eylink = link;
+        MediaCodec codec = null;
+        GpuEncoderSurface gpu = null;
+        Bitmap bitmap = null;
+        FileOutputStream saved = null;
+        int frames = 0;
+        try {
+            listener.stats("正在连接张雪 820R 仪表（EYLink TCP 11111）…");
+            link.start();
+            int width = link.width();
+            int height = link.height();
+            int encoderFps = Math.min(60, Math.max(1, link.fps()));
+            int paceFps = Math.max(5, Math.min(30, encoderFps));
+            int bitrate = link.bitrate();
+            MediaFormat format = MediaFormat.createVideoFormat("video/avc", width, height);
+            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+            format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
+            format.setInteger(MediaFormat.KEY_FRAME_RATE, encoderFps);
+            // 官方 App 使用 2 秒一个 IDR（KEY_I_FRAME_INTERVAL=2）与 CBR。
+            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
+            format.setInteger(MediaFormat.KEY_PRIORITY, 0);
+            format.setInteger(MediaFormat.KEY_LATENCY, 1);
+            if (Build.VERSION.SDK_INT >= 29) format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+            format.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
+            int level = StreamProfile.avcLevel(width, height, encoderFps);
+            format.setInteger(MediaFormat.KEY_LEVEL, level == 30
+                ? MediaCodecInfo.CodecProfileLevel.AVCLevel3
+                : level == 31 ? MediaCodecInfo.CodecProfileLevel.AVCLevel31 : MediaCodecInfo.CodecProfileLevel.AVCLevel4);
+            try {
+                format.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
+            } catch (Exception ignored) {
+                // 个别编码器不支持显式 CBR 设置，按默认码控继续。
+            }
+            String name = new MediaCodecList(MediaCodecList.REGULAR_CODECS).findEncoderForFormat(format);
+            try {
+                if (name == null) throw new IllegalStateException("没有 Surface H.264 编码器");
+                codec = MediaCodec.createByCodecName(name);
+                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                gpu = new GpuEncoderSurface(codec.createInputSurface(), width, height);
+                codec.start();
+                listener.log("输入路径：OpenGL → 编码器Surface（EYLink）");
+            } catch (Exception error) {
+                if (gpu != null) { gpu.close(); gpu = null; }
+                if (codec != null) { codec.release(); codec = null; }
+                listener.log("Surface 初始化不可用，回退原 YUV 输入：" + error.getMessage());
+                format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
+                name = new MediaCodecList(MediaCodecList.REGULAR_CODECS).findEncoderForFormat(format);
+                if (name == null) throw new IllegalStateException("手机没有支持此配置的 H.264 编码器");
+                codec = MediaCodec.createByCodecName(name);
+                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                codec.start();
+            }
+            listener.log("EYLink 编码器 " + name + "，" + width + "×" + height + " Baseline / " + encoderFps + "fps / "
+                + bitrate / 1000 + "kbps；IDR 间隔 2 秒");
+            bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(bitmap);
+            Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+            int[] rgb = gpu == null ? new int[width * height] : null;
+            byte[] yRow = gpu == null ? new byte[width] : null;
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            if (capture != null) saved = new FileOutputStream(capture);
+            byte[] csd = new byte[0];
+            ByteArrayOutputStream partial = new ByteArrayOutputStream();
+            long partialPts = -1;
+            boolean partialKey = false;
+            long began = SystemClock.elapsedRealtime();
+            long lastSubmittedAt = -1;
+            long nextFrame = began;
+            long nextSync = began + 500;
+            long nextStats = began + 1000;
+            long lastStatsAt = began;
+            int lastFrames = 0;
+            while (!stopped) {
+                long now = SystemClock.elapsedRealtime();
+                link.tick(now);
+                if (FramePacing.shouldSubmit(now, nextFrame, lastSubmittedAt, source.hasFreshFrame(), paceFps)) {
+                    if (now >= nextSync) {
+                        Bundle bundle = new Bundle();
+                        bundle.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                        codec.setParameters(bundle);
+                        nextSync = now + 500;
+                    }
+                    int input = source.draw(canvas, paint, frames) ? (gpu != null ? 0 : codec.dequeueInputBuffer(0)) : -1;
+                    if (input >= 0) {
+                        long pts = (now - began) * 1000;
+                        if (gpu != null) gpu.submit(bitmap, pts, source.freshFrame());
+                        else {
+                            bitmap.getPixels(rgb, 0, width, 0, 0, width, height);
+                            Image image = codec.getInputImage(input);
+                            if (image == null) throw new IllegalStateException("编码器未提供 YUV 输入图像，需适配此手机输入格式");
+                            try {
+                                writeYuv(image, rgb, width, height, yRow);
+                            } finally {
+                                image.close();
+                            }
+                            codec.queueInputBuffer(input, 0, width * height * 3 / 2, pts, 0);
+                        }
+                        source.submitted();
+                        lastSubmittedAt = now;
+                        nextFrame = FramePacing.nextDeadline(now, nextFrame, paceFps);
+                    }
+                }
+                int output;
+                while ((output = codec.dequeueOutputBuffer(info, 0)) != MediaCodec.INFO_TRY_AGAIN_LATER) {
+                    if (output == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        MediaFormat actual = codec.getOutputFormat();
+                        csd = new byte[0];
+                        for (String key : new String[]{"csd-0", "csd-1"}) {
+                            if (actual.containsKey(key)) {
+                                csd = Avc.join(csd, Avc.annexB(Avc.bytes(actual.getByteBuffer(key))));
+                            }
+                        }
+                        listener.log("实际输出 " + actual);
+                        continue;
+                    }
+                    if (output < 0) continue;
+                    byte[] data;
+                    try {
+                        ByteBuffer buffer = codec.getOutputBuffer(output);
+                        if (buffer == null || info.size == 0) continue;
+                        buffer.position(info.offset);
+                        buffer.limit(info.offset + info.size);
+                        data = Avc.bytes(buffer);
+                    } finally {
+                        codec.releaseOutputBuffer(output, false);
+                    }
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                        csd = Avc.annexB(data);
+                        continue;
+                    }
+                    boolean key = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
+                    if (partial.size() > 0 && partialPts != info.presentationTimeUs) {
+                        throw new IllegalStateException("编码器分片 PTS 不一致");
+                    }
+                    partialPts = info.presentationTimeUs;
+                    partialKey |= key;
+                    partial.write(data, 0, data.length);
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_PARTIAL_FRAME) != 0) continue;
+                    data = Avc.annexB(partial.toByteArray());
+                    partial.reset();
+                    key = partialKey || Avc.hasNal(data, 5);
+                    partialKey = false;
+                    if (key && (!Avc.hasNal(data, 7) || !Avc.hasNal(data, 8))) data = Avc.join(csd, data);
+                    if (key && (!Avc.hasNal(data, 7) || !Avc.hasNal(data, 8))) {
+                        throw new IllegalStateException("关键帧缺少 SPS/PPS");
+                    }
+                    long timestamp = link.timestamp(SystemClock.elapsedRealtime());
+                    if (saved != null) saved.write(data);
+                    link.sendVideo(data, timestamp, key);
+                    frames++;
+                }
+                if (now >= nextStats) {
+                    long elapsed = Math.max(1, now - lastStatsAt);
+                    listener.stats("发送中 · 编码 " + String.format(Locale.US, "%.1f", (frames - lastFrames) * 1000.0 / elapsed)
+                        + " FPS\n累计编码 " + frames + " 帧 · TCP 已发 " + link.sentFrames() + " 帧 / "
+                        + link.sentBytes() / 1024 + " KiB" + (saved == null ? "" : "\n本机视频=" + capture.getName()));
+                    lastStatsAt = now;
+                    lastFrames = frames;
+                    nextStats = now + 1000;
+                }
+                LockSupport.parkNanos(1000000);
+            }
+            listener.log("发送结束：编码 " + frames + " 帧，EYLink TCP 已发 " + link.sentFrames() + " 帧");
+        } catch (Exception error) {
+            if (!stopped) listener.log("会话失败：" + error.getClass().getSimpleName() + " / " + error.getMessage());
+        } finally {
+            link.close();
+            eylink = null;
+            if (codec != null) {
+                try { codec.stop(); } catch (Exception ignored) { }
+                codec.release();
+            }
+            if (gpu != null) gpu.close();
+            if (bitmap != null) bitmap.recycle();
+            if (saved != null) try { saved.close(); } catch (IOException ignored) { }
+            source.close();
+            listener.finished();
+        }
+    }
+
     private static boolean isTransientJpegSocketError(Exception error) {
         if (error instanceof PortUnreachableException || error instanceof NoRouteToHostException) return true;
         for (Throwable cause = error; cause != null; cause = cause.getCause()) {

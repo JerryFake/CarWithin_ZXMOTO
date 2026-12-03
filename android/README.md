@@ -30,6 +30,14 @@ CarWithin 在同一台 Android 手机上接收系统 CarLife 画面，支持手�
 
 九号 4.3 寸在收到本次会话的有效心跳后才开始发送画面。已建立的会话连续 4 秒无有效回应时结束投屏。
 
+### 张雪 820R（EYLink）
+
+1. 仪表进入投屏/导航互联页面，手机系统 Wi-Fi 连接仪表热点（`iteAP` / `iteAP-xxxx` / `ZXMOTO-xxxx`）。
+2. 「当前输出」→ 品牌「张雪」→「张雪 820R」→「输出设置」点「使用当前 Wi-Fi 热点（AP）」。
+3. 回首页启动本机 CarLife。协商尺寸、心跳与追帧逻辑见 [ZXMOTO-820R.md](ZXMOTO-820R.md)，协议原文见 [docs/ZXMOTO-EYLINK-PROTOCOL.md](../docs/ZXMOTO-EYLINK-PROTOCOL.md)。
+
+张雪 820R 与 iOS 版共用同一套 EYLink 协议：镜像 TCP 11111、`MIRROR_START`→`OK` 协商编码尺寸；不同的只是连接入口（Android 走系统 Wi-Fi 的默认网关，不固定网段）。该档位同样属于实验档，未通过真车验证。
+
 ## 局域网浏览器与 BMS
 
 选择「局域网浏览器」输出，启动 CarLife，用同一局域网的设备打开首页显示的地址。需要接收端播放声音时，在「声音」中选择「随画面传输（Wi-Fi）」。
